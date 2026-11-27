@@ -1,0 +1,37 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %ManufacturerName%
+DriverVer   = 11/28/2026,1.0.0.0
+CatalogFile = WinQcomPower.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = WinQcomPower_Inst, ACPI\SHNG0003
+
+[WinQcomPower_Inst.NT]
+CopyFiles = WinQcomPower_Copy
+
+[WinQcomPower_Copy]
+WinQcomPower.sys
+
+[WinQcomPower_Inst.NT.Services]
+AddService = WinQcomPower, 0x00000002, WinQcomPower_Service
+
+[WinQcomPower_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 1
+ServiceBinary  = %13%\WinQcomPower.sys
+
+[Strings]
+ManufacturerName = "WinSheng"
+DeviceDesc       = "Qualcomm PM8550 Battery, MIPPS Charging & Keys Driver"
