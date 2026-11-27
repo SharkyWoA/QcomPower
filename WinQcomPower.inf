@@ -28,7 +28,7 @@ AddService = WinQcomPower, 0x00000002, WinQcomPower_Service
 [WinQcomPower_Service]
 DisplayName    = %DeviceDesc%
 ServiceType    = 1
-StartType      = 1
+StartType      = 3
 ErrorControl   = 1
 ServiceBinary  = %13%\WinQcomPower.sys
 
