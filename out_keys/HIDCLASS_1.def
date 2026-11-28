@@ -1,3 +1,0 @@
-LIBRARY hidclass.sys
-EXPORTS
-  HidRegisterMinidriver
