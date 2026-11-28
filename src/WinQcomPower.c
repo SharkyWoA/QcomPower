@@ -427,7 +427,7 @@ typedef struct _PWR_EXT {
     QcomSmem         Smem;
 } PWR_EXT;
 
-static VOID PwrWorker(PVOID ctx) {
+static VOID __attribute__((unused)) PwrWorker(PVOID ctx) {
     PWR_EXT *ext = (PWR_EXT *)ctx;
     LARGE_INTEGER wait;
     wait.QuadPart = -50000000LL; /* 5 seconds initial settle delay */
@@ -565,6 +565,8 @@ static NTSTATUS PwrQueryStatus(PVOID ctx, ULONG tag, PBATTERY_STATUS out) {
 }
 
 static NTSTATUS PwrSetNotify(PVOID ctx, ULONG tag, PBATTERY_NOTIFY notify) {
+    static volatile LONG logged = 0;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) pwr_log("WinQcomPower: cb SetNotify\r\n");
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (!ext || !notify) return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
@@ -657,17 +659,12 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== WinQcomPower v1.0.7.0 StartDevice ===\r\n");
+            pwr_log("=== WinQcomPower v1.0.9.0 StartDevice (Pure battc.sys, no SMEM/WMI-reg) ===\r\n");
             ext->Stopping = 0;
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
                 IoInitializeRemoveLockEx(&ext->StopLock, 0x52575053u, 0, 0, sizeof(IO_REMOVE_LOCK));
                 ext->StopLockInited = NT_SUCCESS(IoAcquireRemoveLockEx(&ext->StopLock, ext, "wpwr", 1, sizeof(IO_REMOVE_LOCK)));
-            }
-            if (!ext->SmemVa) {
-                PHYSICAL_ADDRESS pa;
-                pa.QuadPart = (LONGLONG)PA_SMEM_BASE;
-                ext->SmemVa = (volatile uint8_t *)MmMapIoSpace(pa, SZ_SMEM, MmNonCached);
             }
 
             KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
@@ -699,25 +696,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                 st = BatteryClassInitializeDevice(&bmi, &ext->ClassData);
             }
             if (NT_SUCCESS(st)) {
-                if (!ext->WmiRegistered) {
-                    ext->WmiRegistered = NT_SUCCESS(IoWMIRegistrationControl(fdo, WMIREG_ACTION_REGISTER));
-                }
-                if (!ext->ThreadObj) {
-                    OBJECT_ATTRIBUTES oa;
-                    mem_zero(&oa, sizeof(oa));
-                    oa.Length = sizeof(oa);
-                    oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE;
-                    HANDLE th = NULL;
-                    if (NT_SUCCESS(PsCreateSystemThread(&th, 0x1FFFFFu, &oa, NULL, NULL, PwrWorker, ext)) && th) {
-                        if (!NT_SUCCESS(ObReferenceObjectByHandle(th, 0x1FFFFFu, NULL, KernelMode, &ext->ThreadObj, NULL))) {
-                            ext->ThreadObj = NULL;
-                            ext->Stopping = 1;
-                            KeSetEvent(&ext->WakeEvent, IO_NO_INCREMENT, FALSE);
-                        }
-                        ZwClose(th);
-                    }
-                }
-                pwr_log("WinQcomPower v1.0.7.0: battc.sys OK + RO SMEM probe armed\r\n");
+                pwr_log("WinQcomPower v1.0.9.0: battc.sys OK\r\n");
             } else {
                 pwr_log_hex("WinQcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
