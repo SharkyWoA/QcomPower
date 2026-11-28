@@ -475,6 +475,13 @@ static NTSTATUS KeysAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Fdo) {
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS KeysPower(PDEVICE_OBJECT Dev, PIRP Irp) {
+    HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
+    PoStartNextPowerIrp(Irp);
+    IoSkipCurrentIrpStackLocation(Irp);
+    return PoCallDriver(h->NextDeviceObject, Irp);
+}
+
 static NTSTATUS KeysPassThrough(PDEVICE_OBJECT Dev, PIRP Irp) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
     IoSkipCurrentIrpStackLocation(Irp);
@@ -488,6 +495,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath) {
     Drv->DriverExtension->AddDevice = KeysAddDevice;
     for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) Drv->MajorFunction[i] = KeysPassThrough;
     Drv->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = KeysInternalIoctl;
+    Drv->MajorFunction[IRP_MJ_POWER] = KeysPower;
     Drv->MajorFunction[IRP_MJ_PNP] = KeysPnp;
 
     HID_MINIDRIVER_REGISTRATION reg;
