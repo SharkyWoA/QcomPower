@@ -458,6 +458,8 @@ static VOID PwrWorker(PVOID ctx) {
 }
 
 static NTSTATUS PwrQueryTag(PVOID ctx, PULONG tag) {
+    static volatile LONG logged = 0;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) pwr_log("WinQcomPower: cb QueryTag\r\n");
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (!ext || !tag) return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
@@ -469,6 +471,8 @@ static NTSTATUS PwrQueryTag(PVOID ctx, PULONG tag) {
 
 static NTSTATUS PwrQueryInfo(PVOID ctx, ULONG tag, BATTERY_QUERY_INFORMATION_LEVEL level,
                              LONG atRate, PVOID buf, ULONG len, PULONG returned) {
+    static volatile LONG logged = 0;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) pwr_log_hex("WinQcomPower: cb QueryInfo lv/len=", (uint32_t)level, len);
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (returned) *returned = 0;
     if (!ext || !returned) return STATUS_INVALID_PARAMETER;
@@ -544,6 +548,8 @@ static NTSTATUS PwrSetInfo(PVOID ctx, ULONG tag, BATTERY_SET_INFORMATION_LEVEL l
 }
 
 static NTSTATUS PwrQueryStatus(PVOID ctx, ULONG tag, PBATTERY_STATUS out) {
+    static volatile LONG logged = 0;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) pwr_log("WinQcomPower: cb QueryStatus\r\n");
     PWR_EXT *ext = (PWR_EXT *)ctx;
     if (out) mem_zero(out, sizeof(*out));
     if (!ext || !out) return STATUS_INVALID_PARAMETER;
@@ -773,6 +779,8 @@ static NTSTATUS PwrDeviceControl(PDEVICE_OBJECT fdo, PIRP irp) {
 }
 
 static NTSTATUS PwrSystemControl(PDEVICE_OBJECT fdo, PIRP irp) {
+    static volatile LONG logged = 0;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 2) pwr_log_hex("WinQcomPower: cb SysCtrl mn=", irp->CurrentStackLocation->MinorFunction, 0);
     PWR_EXT *ext = (PWR_EXT *)fdo->DeviceExtension;
     NTSTATUS st = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "wpwr", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(st)) { irp->IoStatus.Status = st; irp->IoStatus.Information = 0; IofCompleteRequest(irp, IO_NO_INCREMENT); return st; }
