@@ -659,7 +659,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== WinQcomPower v1.0.9.0 StartDevice (Pure battc.sys, no SMEM/WMI-reg) ===\r\n");
+            pwr_log("=== WinQcomPower v1.0.10.0 StartDevice (CAD.sys-safe battc.sys + WMI) ===\r\n");
             ext->Stopping = 0;
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -696,7 +696,11 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                 st = BatteryClassInitializeDevice(&bmi, &ext->ClassData);
             }
             if (NT_SUCCESS(st)) {
-                pwr_log("WinQcomPower v1.0.9.0: battc.sys OK\r\n");
+                if (!ext->WmiRegistered) {
+                    NTSTATUS wst = IoWMIRegistrationControl(fdo, WMIREG_ACTION_REGISTER);
+                    ext->WmiRegistered = NT_SUCCESS(wst);
+                }
+                pwr_log_hex("WinQcomPower v1.0.10.0: battc.sys OK wmi=", ext->WmiRegistered ? 1u : 0u, 0u);
             } else {
                 pwr_log_hex("WinQcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
@@ -749,8 +753,24 @@ static NTSTATUS PwrDeviceControl(PDEVICE_OBJECT fdo, PIRP irp) {
     }
     st = BatteryClassIoctl(ext->ClassData, irp);
     if (st == STATUS_NOT_SUPPORTED) {
-        IoSkipStack(irp);
-        st = IofCallDriver(ext->LowerDevice, irp);
+        /*
+         * CRITICAL FIX (verified via 0x2B PANIC_STACK_SWITCH minidump):
+         * On an ACPI PDO (ACPI\SHNG0003), forwarding unknown IOCTLs (such as
+         * CAD.sys charging-arbitration notification IOCTLs) down to ACPI.sys
+         * causes ACPI.sys to complete the IRP immediately with STATUS_SUCCESS,
+         * which triggers CAD.sys's WDF completion routine to synchronously
+         * re-send the IOCTL on the same stack until kernel stack overflow (0x2B).
+         * Complete non-battery IOCTLs directly with STATUS_NOT_SUPPORTED instead.
+         */
+        static volatile LONG unsup_logged = 0;
+        if (__atomic_fetch_add(&unsup_logged, 1, __ATOMIC_RELAXED) < 6) {
+            ULONG code = irp->CurrentStackLocation->Parameters.DeviceIoControl.IoControlCode;
+            pwr_log_hex("WinQcomPower: unsup IOCTL completed C00000BB code=", code, 0u);
+        }
+        irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        irp->IoStatus.Information = 0;
+        IofCompleteRequest(irp, IO_NO_INCREMENT);
+        st = STATUS_NOT_SUPPORTED;
     }
     IoReleaseRemoveLockEx(&ext->StopLock, irp, sizeof(IO_REMOVE_LOCK));
     IoReleaseRemoveLockEx(&ext->RemoveLock, irp, sizeof(IO_REMOVE_LOCK));
