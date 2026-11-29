@@ -3,8 +3,8 @@ Signature   = "$WINDOWS NT$"
 Class       = Battery
 ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
 Provider    = %ProviderName%
-DriverVer   = 01/01/2024,1.0.10.0
-CatalogFile = WinQcomPower.cat
+DriverVer   = 11/29/2026,2.0.0.0
+CatalogFile = QcomPower.cat
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -14,39 +14,39 @@ DefaultDestDir = 13
 1 = %DiskName%
 
 [SourceDisksFiles]
-WinQcomPower.sys = 1
+QcomPower.sys = 1
 
 [Manufacturer]
 %ManufacturerName% = Models,NTARM64
 
 [Models.NTARM64]
-%DeviceName% = WinQcomPower_Inst, ACPI\SHNG0003
+%DeviceName% = QcomPower_Inst, ACPI\SHNG0003
 
-[WinQcomPower_Inst.NT]
+[QcomPower_Inst.NT]
 Include   = battery.inf
 Needs     = Battery_Inst
-CopyFiles = WinQcomPower_Copy
-AddReg    = WinQcomPower_AddReg
+CopyFiles = QcomPower_Copy
+AddReg    = QcomPower_AddReg
 
-[WinQcomPower_Copy]
-WinQcomPower.sys
+[QcomPower_Copy]
+QcomPower.sys
 
-[WinQcomPower_AddReg]
+[QcomPower_AddReg]
 HKR,,PowerSourceType,0x00000001,00,00,00,00
 
-[WinQcomPower_Inst.NT.Services]
-AddService = WinQcomPower, 0x00000002, WinQcomPower_Service
+[QcomPower_Inst.NT.Services]
+AddService = QcomPower, 0x00000002, QcomPower_Service
 
-[WinQcomPower_Service]
+[QcomPower_Service]
 DisplayName    = %ServiceDesc%
 ServiceType    = 1
 StartType      = 3
 ErrorControl   = 1
-ServiceBinary  = %13%\WinQcomPower.sys
+ServiceBinary  = %13%\QcomPower.sys
 
 [Strings]
-ProviderName     = "WinSheng"
+ProviderName     = "Sheng"
 ManufacturerName = "Qualcomm / Xiaomi Pad 6S Pro"
-DiskName         = "WinSheng PMIC GLINK Battery Driver Disk"
+DiskName         = "Sheng PMIC GLINK Battery Driver Disk"
 DeviceName       = "Xiaomi Pad 6S Pro BM62 Battery (ADSP PMIC GLINK)"
-ServiceDesc      = "WinSheng Mainline ADSP PMIC GLINK Battery Miniclass Driver"
+ServiceDesc      = "Sheng Mainline ADSP PMIC GLINK Battery Miniclass Driver"

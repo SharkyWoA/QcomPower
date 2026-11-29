@@ -3,8 +3,8 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
-DriverVer   = 01/01/2024,1.0.7.0
-CatalogFile = WinShengKeys.cat
+DriverVer   = 11/29/2026,2.0.0.0
+CatalogFile = ShengKeys.cat
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -14,33 +14,33 @@ DefaultDestDir = 13
 1 = %DiskName%
 
 [SourceDisksFiles]
-WinShengKeys.sys = 1
+ShengKeys.sys = 1
 
 [Manufacturer]
 %ManufacturerName% = Models,NTARM64
 
 [Models.NTARM64]
-%DeviceName% = WinShengKeys_Inst, ACPI\SHNG0007
+%DeviceName% = ShengKeys_Inst, ACPI\SHNG0007
 
-[WinShengKeys_Inst.NT]
-CopyFiles = WinShengKeys_Copy
+[ShengKeys_Inst.NT]
+CopyFiles = ShengKeys_Copy
 
-[WinShengKeys_Copy]
-WinShengKeys.sys
+[ShengKeys_Copy]
+ShengKeys.sys
 
-[WinShengKeys_Inst.NT.Services]
-AddService = WinShengKeys, 0x00000002, WinShengKeys_Service
+[ShengKeys_Inst.NT.Services]
+AddService = ShengKeys, 0x00000002, ShengKeys_Service
 
-[WinShengKeys_Service]
+[ShengKeys_Service]
 DisplayName   = %ServiceDesc%
 ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
-ServiceBinary = %13%\WinShengKeys.sys
+ServiceBinary = %13%\ShengKeys.sys
 
 [Strings]
-ProviderName     = "WinSheng"
+ProviderName     = "Sheng"
 ManufacturerName = "Qualcomm / Xiaomi Pad 6S Pro"
-DiskName         = "WinSheng Physical Keys Driver Disk"
+DiskName         = "Sheng Physical Keys Driver Disk"
 DeviceName       = "Xiaomi Pad 6S Pro Physical Power & Volume Buttons (PDC SPI 481)"
-ServiceDesc      = "WinSheng Zero-Polling SPMI Physical Buttons HID Minidriver"
+ServiceDesc      = "Sheng Zero-Polling SPMI Physical Buttons HID Minidriver"

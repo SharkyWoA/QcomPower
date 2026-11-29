@@ -3,7 +3,7 @@
  * for Xiaomi Pad 6S Pro (sheng, BM62 10,000 mAh / 38,900 mWh dual-cell).
  *
  * Implements:
- *   - Real Windows battc.sys + wmilib.sys Battery Miniclass ABI (verified against s23batt.c).
+ *   - Real Windows battc.sys + wmilib.sys Battery Miniclass ABI (mainline SM8550 battc/wmilib ABI).
  *   - Read-only SMEM (0x81D00000) ADSP/SMP2P/GLINK telemetry probe (never clobbers live
  *     ADSP GLINK FIFO descriptors owned by WinQcomAudio, never kicks IPCC before ADSP ready).
  *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver) + RemoveLock/StopLock.

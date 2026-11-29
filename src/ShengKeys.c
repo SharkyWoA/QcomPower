@@ -84,7 +84,7 @@ static const uint8_t g_KeysReportDesc[] = {
     0x81, 0x03,       /*   Input (Const) */
     0xC0,             /* End Collection */
 
-    /* Collection 2: System Control (Power / Sleep Button) */
+    /* Collection 2: System Control (Power Down 0x81 / Sleep 0x82 / Wake Up 0x83) */
     0x05, 0x01,       /* Usage Page (Generic Desktop) */
     0x09, 0x80,       /* Usage (System Control) */
     0xA1, 0x01,       /* Collection (Application) */
@@ -92,10 +92,12 @@ static const uint8_t g_KeysReportDesc[] = {
     0x15, 0x00,       /*   Logical Minimum (0) */
     0x25, 0x01,       /*   Logical Maximum (1) */
     0x75, 0x01,       /*   Report Size (1) */
-    0x95, 0x01,       /*   Report Count (1) */
+    0x95, 0x03,       /*   Report Count (3) */
     0x09, 0x81,       /*   Usage (System Power Down) */
+    0x09, 0x82,       /*   Usage (System Sleep - Hall Lid Close) */
+    0x09, 0x83,       /*   Usage (System Wake Up - Hall Lid Open) */
     0x81, 0x02,       /*   Input (Data, Var, Abs) */
-    0x75, 0x07,       /*   Report Size (7) */
+    0x75, 0x05,       /*   Report Size (5) */
     0x95, 0x01,       /*   Report Count (1) */
     0x81, 0x03,       /*   Input (Const) */
     0xC0              /* End Collection */
@@ -129,6 +131,9 @@ typedef struct _KEYS_EXT {
     volatile LONG  work_queued;
     uint8_t        pending_report[2];
     volatile LONG  has_pending_report;
+    PCALLBACK_OBJECT hall_cb_obj;
+    PVOID          hall_cb_reg;
+    LONG           last_lid_closed;
 } KEYS_EXT;
 
 static KEYS_EXT *get_ext(PDEVICE_OBJECT Dev) {
@@ -297,6 +302,23 @@ static BOOLEAN KeysIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     return TRUE;
 }
 
+
+static VOID KeysHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    (void)Argument2;
+    KEYS_EXT *ext = (KEYS_EXT *)CallbackContext;
+    if (!ext) return;
+    ULONG mask = (ULONG)(uintptr_t)Argument1;
+    LONG closed = (mask & 1U) ? 1 : 0;
+    LONG prev = __atomic_exchange_n(&ext->last_lid_closed, closed, __ATOMIC_ACQ_REL);
+    if (prev < 0) return; /* initial state broadcast */
+    if (closed != prev) {
+        /* Bit 1 (0x02) = System Sleep on lid close; Bit 2 (0x04) = System Wake Up on lid open */
+        uint8_t bit = closed ? 0x02U : 0x04U;
+        emit_report(ext, 2U, bit);
+        emit_report(ext, 2U, 0x00U);
+    }
+}
+
 static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext) {
     ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: begin\r\n");
     ext->pon_apid = -1;
@@ -368,12 +390,24 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: FAIL IoConnectInterruptEx\r\n");
         return st;
     }
+    ext->last_lid_closed = -1;
+    {
+        static const WCHAR cb_name[] = L"\\Callback\\ShengHallState";
+        UNICODE_STRING u; OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&u, cb_name);
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ext->hall_cb_obj, &oa, TRUE, TRUE)) && ext->hall_cb_obj) {
+            ext->hall_cb_reg = ExRegisterCallback(ext->hall_cb_obj, KeysHallCallback, ext);
+        }
+    }
     hid_enable_read(&ext->read);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: OK PDC SPI 481 armed (zero-polling)\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: OK PDC SPI 481 + Hall Lid Sleep/Wake armed (zero-polling)\r\n");
     return STATUS_SUCCESS;
 }
 
 static VOID KeysStop(KEYS_EXT *ext) {
+    if (ext->hall_cb_reg) { ExUnregisterCallback(ext->hall_cb_reg); ext->hall_cb_reg = NULL; }
+    if (ext->hall_cb_obj) { ObDereferenceObject(ext->hall_cb_obj); ext->hall_cb_obj = NULL; }
     if (ext->irq_obj) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_LINE_BASED, { ext->irq_obj } };
         IoDisconnectInterruptEx(&d);
