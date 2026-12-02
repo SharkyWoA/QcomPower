@@ -129,8 +129,13 @@ typedef struct _KEYS_EXT {
     HID_READ_SLOT  read;
     EX_RUNDOWN_REF rundown;
     volatile LONG  work_queued;
+    volatile LONG  stopping;
+    volatile LONG  resume_pending;
     volatile ULONG isr_latched_pon;
     volatile ULONG isr_latched_gpio;
+    uint32_t       pdc_ver;
+    KEVENT         stop_ev;
+    PVOID          wd_thread;
     uint8_t        pending_ring[8][2];
     volatile ULONG pending_head;
     volatile ULONG pending_tail;
@@ -244,20 +249,52 @@ static void emit_report(KEYS_EXT *ext, uint8_t report_id, uint8_t bits) {
     }
 }
 
+static void keys_rearm_pdc(KEYS_EXT *ext) {
+    if (!ext->pdc_va) return;
+    if (ext->pdc_ver >= 0x30200U) {
+        mmio_write32(ext->pdc_va, PDC_IRQ_CFG + 4U * PDC_PIN, (1U << 3) | 4U);
+    } else {
+        mmio_write32(ext->pdc_va, PDC_IRQ_CFG + 4U * PDC_PIN, 4U);
+        uint32_t en = mmio_read32(ext->pdc_va, PDC_ENABLE_BANK);
+        mmio_write32(ext->pdc_va, PDC_ENABLE_BANK, en | (1U << PDC_PIN));
+    }
+}
+
+static void keys_rearm_all(KEYS_EXT *ext, const char *reason) {
+    if (ext->pon_apid >= 0) {
+        (void)arm_peripheral(ext, ext->pon_apid, BIT_POWER | BIT_RESIN_VOLDN);
+    }
+    if (ext->gpio_apid >= 0) {
+        (void)arm_peripheral(ext, ext->gpio_apid, BIT_GPIO_VOLUP);
+    }
+    keys_rearm_pdc(ext);
+    ext->last_mask = read_pressed_mask(ext);
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", reason);
+}
+
 static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     (void)Dev;
     KEYS_EXT *ext = (KEYS_EXT *)Ctx;
-    __atomic_store_n(&ext->work_queued, 0, __ATOMIC_RELEASE);
+
+    if (__atomic_exchange_n(&ext->resume_pending, 0, __ATOMIC_ACQ_REL) != 0) {
+        keys_rearm_all(ext, "KeysRecover: re-armed PON+GPIO6+PDC\r\n");
+    }
 
     /* Clear latched SPMI peripheral IRQs at PASSIVE_LEVEL (never spin 5ms inside DIRQL ISR!) */
     ULONG lpon  = __atomic_exchange_n(&ext->isr_latched_pon, 0U, __ATOMIC_ACQ_REL);
     ULONG lgpio = __atomic_exchange_n(&ext->isr_latched_gpio, 0U, __ATOMIC_ACQ_REL);
     if (lpon && ext->pon_apid >= 0) {
-        (void)spmi_chn_write8(ext, ext->pon_apid, REG_LATCHED_CLR, (uint8_t)lpon);
+        for (int tries = 0; tries < 3; tries++) {
+            if (spmi_chn_write8(ext, ext->pon_apid, REG_LATCHED_CLR, (uint8_t)lpon)) break;
+            ws_sleep_ms(2);
+        }
         mmio_write32(ext->chn_va, (uint32_t)ext->pon_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE, 1U);
     }
     if (lgpio && ext->gpio_apid >= 0) {
-        (void)spmi_chn_write8(ext, ext->gpio_apid, REG_LATCHED_CLR, (uint8_t)lgpio);
+        for (int tries = 0; tries < 3; tries++) {
+            if (spmi_chn_write8(ext, ext->gpio_apid, REG_LATCHED_CLR, (uint8_t)lgpio)) break;
+            ws_sleep_ms(2);
+        }
         mmio_write32(ext->chn_va, (uint32_t)ext->gpio_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE, 1U);
     }
 
@@ -286,7 +323,52 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
             emit_report(ext, 1U, (uint8_t)(cur & 3U));
         }
     }
+
+    /* Clear work_queued ONLY after all SPMI writes complete (prevents concurrent re-entry on same work_item!) */
+    __atomic_store_n(&ext->work_queued, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0 &&
+        (__atomic_load_n(&ext->isr_latched_pon, __ATOMIC_ACQUIRE) != 0U ||
+         __atomic_load_n(&ext->isr_latched_gpio, __ATOMIC_ACQUIRE) != 0U ||
+         __atomic_load_n(&ext->resume_pending, __ATOMIC_ACQUIRE) != 0)) {
+        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+    }
     ExReleaseRundownProtection(&ext->rundown);
+}
+
+static VOID NTAPI KeysWatchdogThread(PVOID Context) {
+    KEYS_EXT *ext = (KEYS_EXT *)Context;
+    LARGE_INTEGER interval;
+    interval.QuadPart = -40000000LL; /* 4-second zero-overhead SPMI/PDC health guard */
+    while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
+        NTSTATUS wt = KeWaitForSingleObject(&ext->stop_ev, Executive, KernelMode, FALSE, &interval);
+        if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0)
+            break;
+        if (!ext->chn_va || !ext->pdc_va || !ext->irq_obj)
+            continue;
+        if (__atomic_load_n(&ext->work_queued, __ATOMIC_ACQUIRE) != 0)
+            continue;
+        BOOLEAN need_rearm = FALSE;
+        if (ext->pon_apid >= 0 &&
+            (mmio_read32(ext->chn_va, (uint32_t)ext->pon_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE) & 1U) == 0U) {
+            need_rearm = TRUE;
+        }
+        if (ext->gpio_apid >= 0 &&
+            (mmio_read32(ext->chn_va, (uint32_t)ext->gpio_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE) & 1U) == 0U) {
+            need_rearm = TRUE;
+        }
+        if (ext->pdc_ver >= 0x30200U) {
+            uint32_t pcfg = mmio_read32(ext->pdc_va, PDC_IRQ_CFG + 4U * PDC_PIN);
+            if ((pcfg & 0xFU) != ((1U << 3) | 4U)) need_rearm = TRUE;
+        } else {
+            uint32_t pen = mmio_read32(ext->pdc_va, PDC_ENABLE_BANK);
+            if ((pen & (1U << PDC_PIN)) == 0U) need_rearm = TRUE;
+        }
+        if (need_rearm) {
+            __atomic_store_n(&ext->resume_pending, 1, __ATOMIC_RELEASE);
+            KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static VOID KeysDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2) {
@@ -402,14 +484,8 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         (void)arm_peripheral(ext, ext->gpio_apid, BIT_GPIO_VOLUP);
     }
 
-    uint32_t pdc_ver = mmio_read32(ext->pdc_va, PDC_VERSION);
-    if (pdc_ver >= 0x30200U) {
-        mmio_write32(ext->pdc_va, PDC_IRQ_CFG + 4U * PDC_PIN, (1U << 3) | 4U);
-    } else {
-        mmio_write32(ext->pdc_va, PDC_IRQ_CFG + 4U * PDC_PIN, 4U);
-        uint32_t en = mmio_read32(ext->pdc_va, PDC_ENABLE_BANK);
-        mmio_write32(ext->pdc_va, PDC_ENABLE_BANK, en | (1U << PDC_PIN));
-    }
+    ext->pdc_ver = mmio_read32(ext->pdc_va, PDC_VERSION);
+    keys_rearm_pdc(ext);
 
     ext->last_mask = read_pressed_mask(ext);
     KeInitializeSpinLock(&ext->pending_lock);
@@ -443,11 +519,24 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         }
     }
     hid_enable_read(&ext->read);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: OK PDC SPI 481 + Hall Lid Sleep/Wake armed (zero-polling)\r\n");
+    KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
+    HANDLE th = NULL;
+    if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL, KeysWatchdogThread, ext)) && th) {
+        (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->wd_thread, NULL);
+        ZwClose(th);
+    }
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.0.0: OK PDC SPI 481 + Hall Lid + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
 static VOID KeysStop(KEYS_EXT *ext) {
+    __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
+    if (ext->wd_thread) {
+        KeSetEvent(&ext->stop_ev, 0, FALSE);
+        (void)KeWaitForSingleObject(ext->wd_thread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(ext->wd_thread);
+        ext->wd_thread = NULL;
+    }
     if (ext->hall_cb_reg) { ExUnregisterCallback(ext->hall_cb_reg); ext->hall_cb_reg = NULL; }
     if (ext->hall_cb_obj) { ObDereferenceObject(ext->hall_cb_obj); ext->hall_cb_obj = NULL; }
     if (ext->irq_obj) {
@@ -564,6 +653,15 @@ static NTSTATUS KeysAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Fdo) {
 
 static NTSTATUS KeysPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
+    KEYS_EXT *ext = get_ext(Dev);
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    if (sl->MinorFunction == IRP_MN_SET_POWER &&
+        sl->Parameters.Power.Type == DevicePowerState &&
+        sl->Parameters.Power.State == PowerDeviceD0 &&
+        ext && ext->irq_obj && ext->chn_va && ext->pdc_va) {
+        __atomic_store_n(&ext->resume_pending, 1, __ATOMIC_RELEASE);
+        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+    }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(h->NextDeviceObject, Irp);
