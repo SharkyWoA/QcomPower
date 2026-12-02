@@ -129,8 +129,12 @@ typedef struct _KEYS_EXT {
     HID_READ_SLOT  read;
     EX_RUNDOWN_REF rundown;
     volatile LONG  work_queued;
-    uint8_t        pending_report[2];
-    volatile LONG  has_pending_report;
+    volatile ULONG isr_latched_pon;
+    volatile ULONG isr_latched_gpio;
+    uint8_t        pending_ring[8][2];
+    volatile ULONG pending_head;
+    volatile ULONG pending_tail;
+    KSPIN_LOCK     pending_lock;
     PCALLBACK_OBJECT hall_cb_obj;
     PVOID          hall_cb_reg;
     LONG           last_lid_closed;
@@ -229,9 +233,14 @@ static void emit_report(KEYS_EXT *ext, uint8_t report_id, uint8_t bits) {
         }
         hid_complete_irp(irp, STATUS_SUCCESS, sizeof(pkt));
     } else {
-        ext->pending_report[0] = pkt[0];
-        ext->pending_report[1] = pkt[1];
-        __atomic_store_n(&ext->has_pending_report, 1, __ATOMIC_RELEASE);
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+        ULONG next = (ext->pending_head + 1U) & 7U;
+        if (next != ext->pending_tail) {
+            ext->pending_ring[ext->pending_head][0] = pkt[0];
+            ext->pending_ring[ext->pending_head][1] = pkt[1];
+            ext->pending_head = next;
+        }
+        KeReleaseSpinLock(&ext->pending_lock, irql);
     }
 }
 
@@ -239,6 +248,18 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     (void)Dev;
     KEYS_EXT *ext = (KEYS_EXT *)Ctx;
     __atomic_store_n(&ext->work_queued, 0, __ATOMIC_RELEASE);
+
+    /* Clear latched SPMI peripheral IRQs at PASSIVE_LEVEL (never spin 5ms inside DIRQL ISR!) */
+    ULONG lpon  = __atomic_exchange_n(&ext->isr_latched_pon, 0U, __ATOMIC_ACQ_REL);
+    ULONG lgpio = __atomic_exchange_n(&ext->isr_latched_gpio, 0U, __ATOMIC_ACQ_REL);
+    if (lpon && ext->pon_apid >= 0) {
+        (void)spmi_chn_write8(ext, ext->pon_apid, REG_LATCHED_CLR, (uint8_t)lpon);
+        mmio_write32(ext->chn_va, (uint32_t)ext->pon_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE, 1U);
+    }
+    if (lgpio && ext->gpio_apid >= 0) {
+        (void)spmi_chn_write8(ext, ext->gpio_apid, REG_LATCHED_CLR, (uint8_t)lgpio);
+        mmio_write32(ext->chn_va, (uint32_t)ext->gpio_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE, 1U);
+    }
 
     uint32_t cur = read_pressed_mask(ext);
     uint32_t prev = ext->last_mask;
@@ -250,6 +271,20 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
         if ((cur & MASK_POWER) != (prev & MASK_POWER)) {
             emit_report(ext, 2U, (uint8_t)((cur & MASK_POWER) ? 1U : 0U));
         }
+    } else {
+        /* Synthesize clean press+release for brief taps that already released before WorkItem ran */
+        if ((lpon & BIT_POWER) && !(cur & MASK_POWER)) {
+            emit_report(ext, 2U, 1U);
+            emit_report(ext, 2U, 0U);
+        }
+        if ((lpon & BIT_RESIN_VOLDN) && !(cur & MASK_VOL_DOWN)) {
+            emit_report(ext, 1U, (uint8_t)((cur & 3U) | MASK_VOL_DOWN));
+            emit_report(ext, 1U, (uint8_t)(cur & 3U));
+        }
+        if ((lgpio & BIT_GPIO_VOLUP) && !(cur & MASK_VOL_UP)) {
+            emit_report(ext, 1U, (uint8_t)((cur & 3U) | MASK_VOL_UP));
+            emit_report(ext, 1U, (uint8_t)(cur & 3U));
+        }
     }
     ExReleaseRundownProtection(&ext->rundown);
 }
@@ -260,7 +295,7 @@ static VOID KeysDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2) {
     KEYS_EXT *ext = get_ext(dev);
     if (__atomic_exchange_n(&ext->work_queued, 1, __ATOMIC_ACQ_REL) == 0) {
         if (ExAcquireRundownProtection(&ext->rundown)) {
-            IoQueueWorkItem(ext->work_item, KeysWorkRoutine, DelayedWorkQueue, ext);
+            IoQueueWorkItem(ext->work_item, KeysWorkRoutine, CriticalWorkQueue, ext);
         } else {
             __atomic_store_n(&ext->work_queued, 0, __ATOMIC_RELEASE);
         }
@@ -281,19 +316,23 @@ static BOOLEAN KeysIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
             pending &= pending - 1U;
             uint32_t off = (uint32_t)apid * SPMI_CHNL_STRIDE;
             if (apid != ext->pon_apid && apid != ext->gpio_apid) {
+                /* Mask only the unrelated stray APID — never kill PDC pin 1 permanently! */
+                mmio_write32(ext->chn_va, off + SPMI_ACC_ENABLE, 0U);
                 mmio_write32(ext->chn_va, off + SPMI_IRQ_CLEAR, 0xFFU);
                 continue;
             }
             uint32_t st = mmio_read32(ext->chn_va, off + SPMI_IRQ_STATUS);
-            mmio_write32(ext->chn_va, off + SPMI_IRQ_CLEAR, st);
-            if (st) (void)spmi_chn_write8(ext, apid, REG_LATCHED_CLR, (uint8_t)st);
+            /* Mask APID in DIRQL and defer SPMI peripheral write (REG_LATCHED_CLR) to CriticalWorkQueue */
+            mmio_write32(ext->chn_va, off + SPMI_ACC_ENABLE, 0U);
+            mmio_write32(ext->chn_va, off + SPMI_IRQ_CLEAR, st ? st : 0xFFU);
+            if (apid == ext->pon_apid)
+                __atomic_fetch_or(&ext->isr_latched_pon, st ? st : (BIT_POWER | BIT_RESIN_VOLDN), __ATOMIC_RELEASE);
+            else if (apid == ext->gpio_apid)
+                __atomic_fetch_or(&ext->isr_latched_gpio, st ? st : BIT_GPIO_VOLUP, __ATOMIC_RELEASE);
             ours = TRUE;
         }
     }
     if (!ours) {
-        if (++ext->spurious >= 1000U) {
-            mmio_write32(ext->pdc_va, PDC_IRQ_CFG + 4U * PDC_PIN, 4U);
-        }
         return FALSE;
     }
     ext->spurious = 0;
@@ -373,6 +412,9 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     }
 
     ext->last_mask = read_pressed_mask(ext);
+    KeInitializeSpinLock(&ext->pending_lock);
+    ext->pending_head = 0;
+    ext->pending_tail = 0;
     ExInitializeRundownProtection(&ext->rundown);
     KeInitializeDpc(&ext->irq_dpc, KeysDpc, Dev);
     ext->work_item = IoAllocateWorkItem(Dev);
@@ -390,7 +432,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: FAIL IoConnectInterruptEx\r\n");
         return st;
     }
-    ext->last_lid_closed = -1;
+    ext->last_lid_closed = 0; /* Boot with lid open so first real lid-close is never dropped! */
     {
         static const WCHAR cb_name[] = L"\\Callback\\ShengHallState";
         UNICODE_STRING u; OBJECT_ATTRIBUTES oa;
@@ -457,18 +499,29 @@ static NTSTATUS KeysInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             info = sizeof(*a);
         }
         break;
-    case IOCTL_HID_READ_REPORT:
-        if (__atomic_exchange_n(&ext->has_pending_report, 0, __ATOMIC_ACQ_REL) != 0) {
-            if (out_len < sizeof(ext->pending_report) || !buf) {
+    case IOCTL_HID_READ_REPORT: {
+        uint8_t pkt[2];
+        BOOLEAN has = FALSE;
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
+        if (ext->pending_tail != ext->pending_head) {
+            pkt[0] = ext->pending_ring[ext->pending_tail][0];
+            pkt[1] = ext->pending_ring[ext->pending_tail][1];
+            ext->pending_tail = (ext->pending_tail + 1U) & 7U;
+            has = TRUE;
+        }
+        KeReleaseSpinLock(&ext->pending_lock, irql);
+        if (has) {
+            if (out_len < sizeof(pkt) || !buf) {
                 st = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
-            ((uint8_t *)buf)[0] = ext->pending_report[0];
-            ((uint8_t *)buf)[1] = ext->pending_report[1];
-            hid_complete_irp(Irp, STATUS_SUCCESS, sizeof(ext->pending_report));
+            ((uint8_t *)buf)[0] = pkt[0];
+            ((uint8_t *)buf)[1] = pkt[1];
+            hid_complete_irp(Irp, STATUS_SUCCESS, sizeof(pkt));
             return STATUS_SUCCESS;
         }
         return hid_queue_read(&ext->read, Irp);
+    }
     default:
         st = STATUS_NOT_SUPPORTED;
         break;
