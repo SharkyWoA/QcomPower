@@ -554,9 +554,14 @@ static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *
         uint64_t fcc = (uint64_t)snap->Fg1FccMah + (uint64_t)snap->Fg2FccMah;
         uint64_t rm  = (uint64_t)snap->Fg1RmMah  + (uint64_t)snap->Fg2RmMah;
         if (rm > fcc) rm = fcc;
-        fullMwh = (ULONG)((fcc * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+        /* Mainline XIAOMI_BATTMGR_SM8550: FG1_RM/FCC + FG2_RM/FCC are reported in uAh
+         * (e.g. 4627000 + 4674000 = 9301000 uAh = 9301 mAh = ~36181 mWh at 3.89V).
+         * Support both uAh (>50000) and mAh cleanly without 1000x overflow. */
+        uint64_t fccMah = (fcc > 50000ULL) ? ((fcc + 500ULL) / 1000ULL) : fcc;
+        uint64_t rmMah  = (fcc > 50000ULL) ? ((rm  + 500ULL) / 1000ULL) : rm;
+        fullMwh = (ULONG)((fccMah * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
         if (fullMwh < 1000U) fullMwh = desMwh;
-        remMwh  = (ULONG)((rm  * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+        remMwh  = (ULONG)((rmMah  * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
         if (remMwh > fullMwh) remMwh = fullMwh;
     } else if (snap->ValidMask & WINSHENG_BM_VALID_SOC) {
         if (snap->FullMah >= 4000U && snap->FullMah <= 20000U) {
@@ -589,11 +594,14 @@ static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *
                           : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING || snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
         if (usbOnline) {
             ps = BATTERY_POWER_ON_LINE;
-            if (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
-                (snap->BattStatus != WINSHENG_PSY_STATUS_FULL && snap->CurrentMa > 20)) {
+            if (snap->BattStatus == WINSHENG_PSY_STATUS_FULL || pct >= 100U) {
+                /* Full on AC/USB: BATTERY_POWER_ON_LINE only */
+            } else if (snap->BattStatus == WINSHENG_PSY_STATUS_NOT_CHARGING && pct >= 98U) {
+                /* Top-off complete: BATTERY_POWER_ON_LINE only */
+            } else {
+                /* Plugged in and below full: always report BATTERY_CHARGING so Windows
+                 * shows the charging bolt even under brief high boot/load draw on 5V USB. */
                 ps |= BATTERY_CHARGING;
-            } else if (snap->BattStatus == WINSHENG_PSY_STATUS_DISCHARGING && snap->CurrentMa < -50) {
-                ps |= BATTERY_DISCHARGING;
             }
         } else {
             ps = BATTERY_DISCHARGING;
@@ -900,7 +908,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== QcomPower v2.1.0.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + battc.sys) ===\r\n");
+            pwr_log("=== QcomPower v2.1.1.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + battc.sys) ===\r\n");
             __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -978,7 +986,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                         ZwClose(hTh);
                     }
                 }
-                pwr_log_hex("QcomPower v2.1.0.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
+                pwr_log_hex("QcomPower v2.1.1.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
                 pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
