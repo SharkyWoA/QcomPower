@@ -1,19 +1,19 @@
 /*
- * WinQcomPower.c - Mainline-grade Windows 11 ARM64 Battery Miniclass Driver
+ * QcomPower.c - Mainline-grade Windows 11 ARM64 Battery Miniclass Driver
  * for Xiaomi Pad 6S Pro (sheng, BM62 10,000 mAh / 38,900 mWh dual-cell).
  *
  * Implements:
- *   - Real Windows battc.sys + wmilib.sys Battery Miniclass ABI (mainline SM8550 battc/wmilib ABI).
- *   - Read-only SMEM (0x81D00000) ADSP/SMP2P/GLINK telemetry probe (never clobbers live
- *     ADSP GLINK FIFO descriptors owned by WinQcomAudio, never kicks IPCC before ADSP ready).
+ *   - Real Windows battc.sys + wmilib.sys Battery Miniclass ABI (CAD.sys 0x2B safe).
+ *   - Live mainline XIAOMI_BATTMGR_SM8550 telemetry (dual fuel gauge FG1+FG2,
+ *     negated current, temperature, voltage, USB online, cycles, TTE, MiPPS status)
+ *     delivered over kernel callback \Callback\WinShengBattmgr from QcomAudio's
+ *     shared ADSP SMEM GLink PMIC_RTR_ADSP_APPS transport (zero FIFO contention).
  *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver) + RemoveLock/StopLock.
  *   - Write-through diagnostic log at C:\Users\Public\winsheng_pwr.log.
  */
 #include <stdint.h>
 #include <stddef.h>
-#include "QcomSmem.h"
-#include "QcomGlink.h"
-#include "ShengBattmgr.h"
+#include "winsheng_battmgr_ipc.h"
 
 typedef int32_t  NTSTATUS;
 typedef uint8_t  BOOLEAN, UCHAR, KIRQL;
@@ -72,11 +72,13 @@ typedef const uint16_t *PCWSTR;
 #define WMIREG_ACTION_REGISTER          1u
 #define WMIREG_ACTION_DEREGISTER        2u
 #define WMIREG_FLAG_INSTANCE_PDO        0x00000020u
+#define OBJ_PERMANENT                   0x00000010u
 #define OBJ_CASE_INSENSITIVE            0x00000040u
 #define OBJ_KERNEL_HANDLE               0x00000200u
 
 #define BATTERY_TAG_INVALID             0u
 #define BATTERY_UNKNOWN_CAPACITY        0xFFFFFFFFu
+#define BATTERY_UNKNOWN_VOLTAGE         0xFFFFFFFFu
 #define BATTERY_UNKNOWN_TIME            0xFFFFFFFFu
 #define BATTERY_UNKNOWN_RATE            ((LONG)0x80000000)
 #define BATTERY_SYSTEM_BATTERY          0x80000000u
@@ -326,6 +328,14 @@ __declspec(dllimport) VOID     IoReleaseRemoveLockEx(PIO_REMOVE_LOCK, PVOID, ULO
 __declspec(dllimport) VOID     IoReleaseRemoveLockAndWaitEx(PIO_REMOVE_LOCK, PVOID, ULONG);
 __declspec(dllimport) NTSTATUS IoWMIRegistrationControl(PDEVICE_OBJECT, ULONG);
 __declspec(dllimport) VOID     RtlInitUnicodeString(PUNICODE_STRING, PCWSTR);
+typedef VOID (*PCALLBACK_FUNCTION)(PVOID CallbackContext, PVOID Argument1, PVOID Argument2);
+__declspec(dllimport) VOID     KeInitializeSpinLock(ULONGLONG *);
+__declspec(dllimport) KIRQL    KeAcquireSpinLockRaiseToDpc(ULONGLONG *);
+__declspec(dllimport) VOID     KeReleaseSpinLock(ULONGLONG *, KIRQL);
+__declspec(dllimport) NTSTATUS ExCreateCallback(PVOID *, POBJECT_ATTRIBUTES, BOOLEAN, BOOLEAN);
+__declspec(dllimport) PVOID    ExRegisterCallback(PVOID, PCALLBACK_FUNCTION, PVOID);
+__declspec(dllimport) VOID     ExUnregisterCallback(PVOID);
+__declspec(dllimport) VOID     ExNotifyCallback(PVOID, PVOID, PVOID);
 __declspec(dllimport) NTSTATUS ZwCreateFile(HANDLE *, ULONG, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
 __declspec(dllimport) NTSTATUS ZwWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, ULONG *);
 __declspec(dllimport) NTSTATUS ZwClose(HANDLE);
@@ -389,8 +399,84 @@ static inline void IoCopyStackToNext(PIRP irp) {
     nxt->FileObject    = cur->FileObject;
 }
 
+static size_t pwr_append_str(char *dst, size_t pos, size_t cap, const char *s) {
+    while (*s && pos + 1U < cap) dst[pos++] = *s++;
+    dst[pos] = 0;
+    return pos;
+}
+
+static size_t pwr_append_u32(char *dst, size_t pos, size_t cap, uint32_t v) {
+    char tmp[16];
+    size_t n = 0U;
+    if (v == 0U) { tmp[n++] = '0'; }
+    else { while (v > 0U && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (v % 10U)); v /= 10U; } }
+    while (n > 0U && pos + 1U < cap) dst[pos++] = tmp[--n];
+    dst[pos] = 0;
+    return pos;
+}
+
+static size_t pwr_append_i32(char *dst, size_t pos, size_t cap, int32_t v) {
+    if (v < 0) {
+        if (pos + 1U < cap) dst[pos++] = '-';
+        uint32_t mag = (uint32_t)(-(int64_t)v);
+        return pwr_append_u32(dst, pos, cap, mag);
+    }
+    return pwr_append_u32(dst, pos, cap, (uint32_t)v);
+}
+
+static void pwr_log_snapshot(const WINSHENG_BATTMGR_SNAPSHOT *snap, ULONG pwrState, ULONG remMwh, ULONG fullMwh, LONG rateMw) {
+    char buf[240];
+    size_t p = 0U;
+    int32_t tWhole = snap->TempC_x100 / 100;
+    uint32_t tFrac = (uint32_t)((snap->TempC_x100 >= 0 ? snap->TempC_x100 : -snap->TempC_x100) % 100);
+    p = pwr_append_str(buf, p, sizeof(buf), "[BATT] soc=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->Percent);
+    p = pwr_append_str(buf, p, sizeof(buf), "% fg1=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->Fg1RmMah);
+    p = pwr_append_str(buf, p, sizeof(buf), "/");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->Fg1FccMah);
+    p = pwr_append_str(buf, p, sizeof(buf), " fg2=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->Fg2RmMah);
+    p = pwr_append_str(buf, p, sizeof(buf), "/");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->Fg2FccMah);
+    p = pwr_append_str(buf, p, sizeof(buf), " mwh=");
+    p = pwr_append_u32(buf, p, sizeof(buf), remMwh);
+    p = pwr_append_str(buf, p, sizeof(buf), "/");
+    p = pwr_append_u32(buf, p, sizeof(buf), fullMwh);
+    p = pwr_append_str(buf, p, sizeof(buf), " mv=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->VoltageMv);
+    p = pwr_append_str(buf, p, sizeof(buf), " ma=");
+    p = pwr_append_i32(buf, p, sizeof(buf), snap->CurrentMa);
+    p = pwr_append_str(buf, p, sizeof(buf), " mw=");
+    p = pwr_append_i32(buf, p, sizeof(buf), rateMw);
+    p = pwr_append_str(buf, p, sizeof(buf), " T=");
+    p = pwr_append_i32(buf, p, sizeof(buf), tWhole);
+    p = pwr_append_str(buf, p, sizeof(buf), ".");
+    if (tFrac < 10U) p = pwr_append_str(buf, p, sizeof(buf), "0");
+    p = pwr_append_u32(buf, p, sizeof(buf), tFrac);
+    p = pwr_append_str(buf, p, sizeof(buf), "C usb=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->UsbOnline);
+    p = pwr_append_str(buf, p, sizeof(buf), " rt=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->RealType);
+    p = pwr_append_str(buf, p, sizeof(buf), " pmax=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->PowerMaxW);
+    p = pwr_append_str(buf, p, sizeof(buf), "W auth=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->Authentic);
+    p = pwr_append_str(buf, p, sizeof(buf), "/");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->SlaveAuthentic);
+    p = pwr_append_str(buf, p, sizeof(buf), " pd=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->PdVerified);
+    p = pwr_append_str(buf, p, sizeof(buf), " fc=");
+    p = pwr_append_u32(buf, p, sizeof(buf), snap->FastchgMode);
+    p = pwr_append_str(buf, p, sizeof(buf), " ps=");
+    p = pwr_append_u32(buf, p, sizeof(buf), pwrState);
+    p = pwr_append_str(buf, p, sizeof(buf), "\r\n");
+    pwr_log(buf);
+}
+
 typedef struct _PWR_STATE {
     BOOLEAN Valid;
+    BOOLEAN HasRealData;
     ULONG   Tag;
     ULONG   PowerState;
     ULONG   DesignedMwh;
@@ -401,7 +487,7 @@ typedef struct _PWR_STATE {
     ULONG   TempTenthsK;
     ULONG   Cycles;
     ULONG   Percent;
-    BOOLEAN SmemProbed;
+    ULONG   TimeToEmptySec;
 } PWR_STATE;
 
 typedef struct _PWR_EXT {
@@ -423,35 +509,184 @@ typedef struct _PWR_EXT {
     ULONG            NotifyPowerState;
     ULONG            NotifyLowCap;
     ULONG            NotifyHighCap;
-    volatile uint8_t *SmemVa;
-    QcomSmem         Smem;
+    ULONGLONG        SnapSpinLock;
+    WINSHENG_BATTMGR_SNAPSHOT PendingSnap;
+    BOOLEAN          PendingSnapValid;
+    PVOID            BattCbObj;
+    PVOID            BattCbReg;
+    PVOID            ReqCbObj;
 } PWR_EXT;
 
-static VOID __attribute__((unused)) PwrWorker(PVOID ctx) {
-    PWR_EXT *ext = (PWR_EXT *)ctx;
-    LARGE_INTEGER wait;
-    wait.QuadPart = -50000000LL; /* 5 seconds initial settle delay */
-    KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, &wait);
-    if (!ext->Stopping && ext->SmemVa) {
-        /* Strictly read-only SMEM probe — never resets GLINK head/tail or kicks IPCC */
-        ext->Smem.base = ext->SmemVa;
-        ext->Smem.size = SZ_SMEM;
-        uint32_t toc = qcom_smem_read32(&ext->Smem, SZ_SMEM - 0x1000U);
-        QcomSmemPartition part;
-        int prc = qcom_smem_partition(&ext->Smem, QCOM_SMEM_HOST_APPS, SMEM_HOST_ADSP, &part);
-        pwr_log_hex("WinQcomPower: SMEM_RO toc/part_rc=", toc, (uint32_t)prc);
-        if (prc == QcomSmemOk) {
-            uint32_t s_off = 0, s_sz = 0, g_off = 0, g_sz = 0;
-            int smp_rc = qcom_smem_find(&ext->Smem, &part, SMEM_SMP2P_ADSP_IN, &s_off, &s_sz);
-            int glk_rc = qcom_smem_find(&ext->Smem, &part, SMEM_GLINK_DESC, &g_off, &g_sz);
-            pwr_log_hex("WinQcomPower: SMEM_RO smp2p_rc/glink_rc=", (uint32_t)smp_rc, (uint32_t)glk_rc);
-            KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
-            ext->State.SmemProbed = TRUE;
-            KeSetEvent(&ext->StateLock, IO_NO_INCREMENT, FALSE);
+/* Runs at IRQL <= DISPATCH_LEVEL when QcomAudio publishes a live ADSP battmgr snapshot */
+static VOID OnBattmgrSnapshot(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    PWR_EXT *ext = (PWR_EXT *)CallbackContext;
+    const WINSHENG_BATTMGR_SNAPSHOT *snap = (const WINSHENG_BATTMGR_SNAPSHOT *)Argument1;
+    (void)Argument2;
+    if (!ext || !snap || snap->Magic != WINSHENG_BATTMGR_MAGIC || snap->Version != WINSHENG_BATTMGR_VERSION) {
+        return;
+    }
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->SnapSpinLock);
+    mem_copy(&ext->PendingSnap, snap, sizeof(*snap));
+    ext->PendingSnapValid = TRUE;
+    KeReleaseSpinLock(&ext->SnapSpinLock, irql);
+    KeSetEvent(&ext->WakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *snap, ULONG *logCount) {
+    BOOLEAN notify = FALSE;
+    BOOLEAN logNow = FALSE;
+    ULONG outPs = 0U, outRem = 0U, outFull = 0U;
+    LONG outRate = BATTERY_UNKNOWN_RATE;
+
+    KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
+    PWR_STATE prev = ext->State;
+    BOOLEAN firstReal = !prev.HasRealData;
+
+    uint32_t desMah = (snap->DesignMah >= 4000U && snap->DesignMah <= 20000U) ? snap->DesignMah : SHENG_DESIGN_MAH;
+    ULONG desMwh = (ULONG)(((uint64_t)desMah * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+
+    ULONG fullMwh = prev.FullMwh ? prev.FullMwh : desMwh;
+    ULONG remMwh  = prev.RemainingMwh;
+    ULONG pct     = (snap->Percent <= 100U) ? snap->Percent : 100U;
+
+    if ((snap->ValidMask & WINSHENG_BM_VALID_FG12) &&
+        ((uint64_t)snap->Fg1FccMah + (uint64_t)snap->Fg2FccMah) > 0ULL) {
+        uint64_t fcc = (uint64_t)snap->Fg1FccMah + (uint64_t)snap->Fg2FccMah;
+        uint64_t rm  = (uint64_t)snap->Fg1RmMah  + (uint64_t)snap->Fg2RmMah;
+        if (rm > fcc) rm = fcc;
+        fullMwh = (ULONG)((fcc * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+        if (fullMwh < 1000U) fullMwh = desMwh;
+        remMwh  = (ULONG)((rm  * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+        if (remMwh > fullMwh) remMwh = fullMwh;
+    } else if (snap->ValidMask & WINSHENG_BM_VALID_SOC) {
+        if (snap->FullMah >= 4000U && snap->FullMah <= 20000U) {
+            fullMwh = (ULONG)(((uint64_t)snap->FullMah * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+        } else {
+            fullMwh = desMwh;
+        }
+        remMwh = (ULONG)(((uint64_t)fullMwh * pct + 50ULL) / 100ULL);
+        if (remMwh > fullMwh) remMwh = fullMwh;
+    }
+
+    ULONG voltMv = prev.VoltageMv;
+    if ((snap->ValidMask & WINSHENG_BM_VALID_VOLT) && snap->VoltageMv >= 2500U && snap->VoltageMv <= 10000U) {
+        voltMv = snap->VoltageMv;
+    } else if (voltMv == BATTERY_UNKNOWN_VOLTAGE) {
+        voltMv = SHENG_DESIGN_MV;
+    }
+
+    LONG rateMw = BATTERY_UNKNOWN_RATE;
+    if (snap->ValidMask & WINSHENG_BM_VALID_CURR) {
+        int64_t mw = ((int64_t)voltMv * (int64_t)snap->CurrentMa) / 1000LL;
+        if (mw > 200000LL) mw = 200000LL;
+        if (mw < -200000LL) mw = -200000LL;
+        rateMw = (LONG)mw;
+    }
+
+    ULONG ps = prev.PowerState;
+    if (snap->ValidMask & (WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS)) {
+        BOOLEAN usbOnline = (snap->ValidMask & WINSHENG_BM_VALID_USB) ? (snap->UsbOnline != 0U)
+                          : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING || snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
+        if (usbOnline) {
+            ps = BATTERY_POWER_ON_LINE;
+            if (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
+                (snap->BattStatus != WINSHENG_PSY_STATUS_FULL && snap->CurrentMa > 20)) {
+                ps |= BATTERY_CHARGING;
+            } else if (snap->BattStatus == WINSHENG_PSY_STATUS_DISCHARGING && snap->CurrentMa < -50) {
+                ps |= BATTERY_DISCHARGING;
+            }
+        } else {
+            ps = BATTERY_DISCHARGING;
+            if (pct <= 2U || (pct <= 4U && voltMv >= 2500U && voltMv < 3400U)) {
+                ps |= BATTERY_CRITICAL;
+            }
         }
     }
-    wait.QuadPart = -100000000LL; /* 10 seconds idle wake check */
-    while (!ext->Stopping) {
+
+    ULONG tempTk = prev.TempTenthsK ? prev.TempTenthsK : 2982u;
+    if ((snap->ValidMask & WINSHENG_BM_VALID_TEMP) && snap->TempC_x100 >= -4000 && snap->TempC_x100 <= 9000) {
+        tempTk = (ULONG)((snap->TempC_x100 + 27315 + 5) / 10);
+    }
+
+    ext->State.Valid          = TRUE;
+    ext->State.HasRealData    = TRUE;
+    if (firstReal) {
+        /* Bump tag 1 -> 2 once on first real telemetry so battc.sys re-queries real FullCharged/Design/Cycles */
+        ext->State.Tag        = 2u;
+    }
+    ext->State.DesignedMwh    = desMwh;
+    ext->State.FullMwh        = fullMwh;
+    ext->State.RemainingMwh   = remMwh;
+    ext->State.VoltageMv      = voltMv;
+    ext->State.RateMw         = rateMw;
+    ext->State.TempTenthsK    = tempTk;
+    ext->State.Percent        = pct;
+    if (snap->ValidMask & WINSHENG_BM_VALID_CYCLES) {
+        ext->State.Cycles     = snap->CycleCount;
+    }
+    if (snap->ValidMask & WINSHENG_BM_VALID_TIME) {
+        ext->State.TimeToEmptySec = snap->TimeToEmptySec;
+    }
+    ext->State.PowerState     = ps;
+
+    if (firstReal || ps != prev.PowerState || pct != prev.Percent) {
+        notify = TRUE;
+        logNow = TRUE;
+    }
+    if (ext->NotifyArmed) {
+        if (ps != ext->NotifyPowerState || remMwh < ext->NotifyLowCap || remMwh > ext->NotifyHighCap) {
+            notify = TRUE;
+        }
+    }
+    outPs = ps; outRem = remMwh; outFull = fullMwh; outRate = rateMw;
+    PVOID cls = ext->ClassData;
+    KeSetEvent(&ext->StateLock, IO_NO_INCREMENT, FALSE);
+
+    if (notify && cls) {
+        (void)BatteryClassStatusNotify(cls);
+    }
+    (*logCount)++;
+    if (logNow || ((*logCount % 12U) == 0U)) {
+        pwr_log_snapshot(snap, outPs, outRem, outFull, outRate);
+    }
+}
+
+static VOID PwrWorker(PVOID ctx) {
+    PWR_EXT *ext = (PWR_EXT *)ctx;
+    ULONG logCount = 0U;
+
+    /* Ask QcomAudio to immediately push its latest cached snapshot if ADSP is already up */
+    if (ext->ReqCbObj) {
+        ExNotifyCallback(ext->ReqCbObj, (PVOID)(ULONG_PTR)1U, NULL);
+    }
+
+    while (!__atomic_load_n(&ext->Stopping, __ATOMIC_ACQUIRE)) {
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        BOOLEAN haveSnap = FALSE;
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->SnapSpinLock);
+        if (ext->PendingSnapValid) {
+            mem_copy(&snap, &ext->PendingSnap, sizeof(snap));
+            ext->PendingSnapValid = FALSE;
+            haveSnap = TRUE;
+        }
+        KeReleaseSpinLock(&ext->SnapSpinLock, irql);
+
+        if (haveSnap) {
+            ApplyBattmgrSnapshot(ext, &snap, &logCount);
+            continue;
+        }
+
+        BOOLEAN hasReal = FALSE;
+        KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
+        hasReal = ext->State.HasRealData;
+        KeSetEvent(&ext->StateLock, IO_NO_INCREMENT, FALSE);
+
+        if (!hasReal && ext->ReqCbObj) {
+            ExNotifyCallback(ext->ReqCbObj, (PVOID)(ULONG_PTR)1U, NULL);
+        }
+
+        LARGE_INTEGER wait;
+        wait.QuadPart = hasReal ? -150000000LL : -20000000LL; /* 2s until first real sync, then 15s idle */
         KeWaitForSingleObject(&ext->WakeEvent, Executive, KernelMode, FALSE, &wait);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -513,12 +748,16 @@ static NTSTATUS PwrQueryInfo(PVOID ctx, ULONG tag, BATTERY_QUERY_INFORMATION_LEV
         scalar = s.TempTenthsK; src = &scalar; need = sizeof(scalar);
         break;
     case BatteryEstimatedTime: {
-        LONG rate = atRate ? atRate : ((s.RateMw < 0 && s.RateMw != BATTERY_UNKNOWN_RATE) ? s.RateMw : 0);
-        if (rate < 0 && rate != BATTERY_UNKNOWN_RATE) {
-            uint64_t secs = ((uint64_t)s.RemainingMwh * 3600ULL) / (uint64_t)(-(int64_t)rate);
-            scalar = (secs > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : (ULONG)secs;
+        if (atRate == 0 && s.HasRealData && !(s.PowerState & BATTERY_POWER_ON_LINE) && s.TimeToEmptySec > 0U) {
+            scalar = s.TimeToEmptySec;
         } else {
-            scalar = BATTERY_UNKNOWN_TIME;
+            LONG rate = atRate ? atRate : ((s.RateMw < 0 && s.RateMw != BATTERY_UNKNOWN_RATE) ? s.RateMw : 0);
+            if (rate < 0 && rate != BATTERY_UNKNOWN_RATE && s.RemainingMwh != BATTERY_UNKNOWN_CAPACITY) {
+                uint64_t secs = ((uint64_t)s.RemainingMwh * 3600ULL) / (uint64_t)(-(int64_t)rate);
+                scalar = (secs > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : (ULONG)secs;
+            } else {
+                scalar = BATTERY_UNKNOWN_TIME;
+            }
         }
         src = &scalar; need = sizeof(scalar);
         break;
@@ -634,20 +873,22 @@ static NTSTATUS SendSync(PDEVICE_OBJECT lower, PIRP irp) {
 }
 
 static VOID StopHw(PWR_EXT *ext, PVOID tag) {
-    ext->Stopping = 1;
+    __atomic_store_n(&ext->Stopping, 1, __ATOMIC_RELEASE);
+    if (ext->BattCbReg) { ExUnregisterCallback(ext->BattCbReg); ext->BattCbReg = NULL; }
     KeSetEvent(&ext->WakeEvent, IO_NO_INCREMENT, FALSE);
     if (ext->ThreadObj) {
         KeWaitForSingleObject(ext->ThreadObj, Executive, KernelMode, FALSE, NULL);
         ObfDereferenceObject(ext->ThreadObj);
         ext->ThreadObj = NULL;
     }
+    if (ext->BattCbObj) { ObfDereferenceObject(ext->BattCbObj); ext->BattCbObj = NULL; }
+    if (ext->ReqCbObj)  { ObfDereferenceObject(ext->ReqCbObj);  ext->ReqCbObj  = NULL; }
     if (ext->StopLockInited) {
         IoReleaseRemoveLockAndWaitEx(&ext->StopLock, tag, sizeof(IO_REMOVE_LOCK));
         ext->StopLockInited = FALSE;
     }
     if (ext->WmiRegistered) { IoWMIRegistrationControl(ext->Fdo, WMIREG_ACTION_DEREGISTER); ext->WmiRegistered = FALSE; }
     if (ext->ClassData) { BatteryClassUnload(ext->ClassData); ext->ClassData = NULL; }
-    if (ext->SmemVa) { MmUnmapIoSpace((PVOID)ext->SmemVa, SZ_SMEM); ext->SmemVa = NULL; }
 }
 
 static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
@@ -659,25 +900,29 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== WinQcomPower v1.0.10.0 StartDevice (CAD.sys-safe battc.sys + WMI) ===\r\n");
-            ext->Stopping = 0;
+            pwr_log("=== QcomPower v2.1.0.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + battc.sys) ===\r\n");
+            __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
                 IoInitializeRemoveLockEx(&ext->StopLock, 0x52575053u, 0, 0, sizeof(IO_REMOVE_LOCK));
                 ext->StopLockInited = NT_SUCCESS(IoAcquireRemoveLockEx(&ext->StopLock, ext, "wpwr", 1, sizeof(IO_REMOVE_LOCK)));
             }
 
+            /* Initialize pre-ADSP state safely as DISCHARGING + UNKNOWN (NEVER fake 85% AC!) */
             KeWaitForSingleObject(&ext->StateLock, Executive, KernelMode, FALSE, NULL);
-            ext->State.Valid = TRUE;
-            ext->State.Tag = 1u;
-            ext->State.DesignedMwh = SHENG_DESIGN_MWH;
-            ext->State.FullMwh = SHENG_DESIGN_MWH;
-            ext->State.Percent = 85u;
-            ext->State.RemainingMwh = (SHENG_DESIGN_MWH * 85u) / 100u;
-            ext->State.VoltageMv = SHENG_DESIGN_MV;
-            ext->State.RateMw = 0;
-            ext->State.TempTenthsK = 2981u;
-            ext->State.PowerState = BATTERY_POWER_ON_LINE;
+            if (!ext->State.HasRealData) {
+                ext->State.Valid          = TRUE;
+                ext->State.Tag            = 1u;
+                ext->State.DesignedMwh    = SHENG_DESIGN_MWH;
+                ext->State.FullMwh        = SHENG_DESIGN_MWH;
+                ext->State.Percent        = 0u;
+                ext->State.RemainingMwh   = BATTERY_UNKNOWN_CAPACITY;
+                ext->State.VoltageMv      = BATTERY_UNKNOWN_VOLTAGE;
+                ext->State.RateMw         = BATTERY_UNKNOWN_RATE;
+                ext->State.TempTenthsK    = 2982u;
+                ext->State.TimeToEmptySec = 0u;
+                ext->State.PowerState     = BATTERY_DISCHARGING;
+            }
             KeSetEvent(&ext->StateLock, IO_NO_INCREMENT, FALSE);
 
             if (!ext->ClassData) {
@@ -700,9 +945,42 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                     NTSTATUS wst = IoWMIRegistrationControl(fdo, WMIREG_ACTION_REGISTER);
                     ext->WmiRegistered = NT_SUCCESS(wst);
                 }
-                pwr_log_hex("WinQcomPower v1.0.10.0: battc.sys OK wmi=", ext->WmiRegistered ? 1u : 0u, 0u);
+                /* Subscribe to \Callback\WinShengBattmgr from QcomAudio's shared ADSP PMIC_RTR transport */
+                if (!ext->BattCbObj) {
+                    UNICODE_STRING uCb;
+                    OBJECT_ATTRIBUTES oa;
+                    RtlInitUnicodeString(&uCb, WINSHENG_BATTMGR_CB_NAME);
+                    mem_zero(&oa, sizeof(oa));
+                    oa.Length = sizeof(oa);
+                    oa.ObjectName = &uCb;
+                    oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_PERMANENT;
+                    if (NT_SUCCESS(ExCreateCallback(&ext->BattCbObj, &oa, TRUE, TRUE)) && ext->BattCbObj) {
+                        ext->BattCbReg = ExRegisterCallback(ext->BattCbObj, OnBattmgrSnapshot, ext);
+                    }
+                }
+                if (!ext->ReqCbObj) {
+                    UNICODE_STRING uReq;
+                    OBJECT_ATTRIBUTES oa;
+                    RtlInitUnicodeString(&uReq, WINSHENG_BATTMGR_REQ_CB_NAME);
+                    mem_zero(&oa, sizeof(oa));
+                    oa.Length = sizeof(oa);
+                    oa.ObjectName = &uReq;
+                    oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_PERMANENT;
+                    (void)ExCreateCallback(&ext->ReqCbObj, &oa, TRUE, TRUE);
+                }
+                if (!ext->ThreadObj) {
+                    HANDLE hTh = NULL;
+                    if (NT_SUCCESS(PsCreateSystemThread(&hTh, 0x001F03FFu, NULL, NULL, NULL, PwrWorker, ext))) {
+                        PVOID obj = NULL;
+                        if (NT_SUCCESS(ObReferenceObjectByHandle(hTh, 0x001F03FFu, NULL, KernelMode, &obj, NULL))) {
+                            ext->ThreadObj = obj;
+                        }
+                        ZwClose(hTh);
+                    }
+                }
+                pwr_log_hex("QcomPower v2.1.0.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
-                pwr_log_hex("WinQcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
+                pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
         }
         irp->IoStatus.Status = st;
@@ -842,6 +1120,7 @@ static NTSTATUS PwrAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     IoInitializeRemoveLockEx(&ext->RemoveLock, 0x52575052u, 0, 0, sizeof(IO_REMOVE_LOCK));
     KeInitializeEvent(&ext->StateLock, SynchronizationEvent, TRUE);
     KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeSpinLock(&ext->SnapSpinLock);
     ext->WmiLibContext.GuidCount = 0;
     ext->WmiLibContext.QueryWmiRegInfo = PwrQueryWmiReg;
     ext->WmiLibContext.QueryWmiDataBlock = PwrQueryWmiData;
