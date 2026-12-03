@@ -1,0 +1,70 @@
+/*
+ * qcompower_rate.h - Pure C power-state & charge/discharge rate calculation
+ * for QcomPower.sys (Windows battc.sys miniclass ABI).
+ *
+ * Portable across Windows ARM64 kernel builds and host ASan/UBSan unit tests.
+ */
+#ifndef QCOMPOWER_RATE_H
+#define QCOMPOWER_RATE_H
+
+#include <stdint.h>
+#include "winsheng_battmgr_ipc.h"
+
+#define QCOMPWR_BATTERY_UNKNOWN_RATE    ((int32_t)0x80000000U)
+#define QCOMPWR_BATTERY_POWER_ON_LINE   0x00000001U
+#define QCOMPWR_BATTERY_DISCHARGING     0x00000002U
+#define QCOMPWR_BATTERY_CHARGING        0x00000004U
+#define QCOMPWR_BATTERY_CRITICAL        0x00000008U
+
+static inline void qcompower_compute_ps_and_rate(
+    const WINSHENG_BATTMGR_SNAPSHOT *snap,
+    uint32_t prev_ps,
+    uint32_t pct,
+    uint32_t volt_mv,
+    uint32_t *out_ps,
+    int32_t *out_rate_mw)
+{
+    int32_t rate_mw = QCOMPWR_BATTERY_UNKNOWN_RATE;
+    if (snap->ValidMask & WINSHENG_BM_VALID_CURR) {
+        int64_t mw = ((int64_t)volt_mv * (int64_t)snap->CurrentMa) / 1000LL;
+        if (mw > 200000LL) mw = 200000LL;
+        if (mw < -200000LL) mw = -200000LL;
+        rate_mw = (int32_t)mw;
+    }
+
+    uint32_t ps = prev_ps;
+    if (snap->ValidMask & (WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS)) {
+        int usb_online = (snap->ValidMask & WINSHENG_BM_VALID_USB) ? (snap->UsbOnline != 0U)
+                       : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
+                          snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
+        if (usb_online) {
+            ps = QCOMPWR_BATTERY_POWER_ON_LINE;
+            if (snap->BattStatus == WINSHENG_PSY_STATUS_FULL || pct >= 100U) {
+                /* Full on AC/USB: BATTERY_POWER_ON_LINE only */
+            } else if (snap->BattStatus == WINSHENG_PSY_STATUS_NOT_CHARGING && pct >= 98U) {
+                /* Top-off complete: BATTERY_POWER_ON_LINE only */
+            } else {
+                /* Plugged in and below full: always report BATTERY_CHARGING so Windows
+                 * shows the charging bolt even under brief high boot/load draw on 5V USB. */
+                ps |= QCOMPWR_BATTERY_CHARGING;
+            }
+        } else {
+            ps = QCOMPWR_BATTERY_DISCHARGING;
+            if (pct <= 2U || (pct <= 4U && volt_mv >= 2500U && volt_mv < 3400U)) {
+                ps |= QCOMPWR_BATTERY_CRITICAL;
+            }
+        }
+    }
+
+    /* Windows Battery Miniclass contract: never report a negative RateMw together with
+     * BATTERY_CHARGING (contradictory state confuses Power Manager / Taskbar). Preserve
+     * BATTERY_UNKNOWN_RATE (0x80000000) when current telemetry is not present. */
+    if ((ps & QCOMPWR_BATTERY_CHARGING) && rate_mw != QCOMPWR_BATTERY_UNKNOWN_RATE && rate_mw < 0) {
+        rate_mw = 0;
+    }
+
+    if (out_ps) *out_ps = ps;
+    if (out_rate_mw) *out_rate_mw = rate_mw;
+}
+
+#endif /* QCOMPOWER_RATE_H */

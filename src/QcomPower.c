@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "winsheng_battmgr_ipc.h"
+#include "qcompower_rate.h"
 
 typedef int32_t  NTSTATUS;
 typedef uint8_t  BOOLEAN, UCHAR, KIRQL;
@@ -580,36 +581,10 @@ static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *
         voltMv = SHENG_DESIGN_MV;
     }
 
-    LONG rateMw = BATTERY_UNKNOWN_RATE;
-    if (snap->ValidMask & WINSHENG_BM_VALID_CURR) {
-        int64_t mw = ((int64_t)voltMv * (int64_t)snap->CurrentMa) / 1000LL;
-        if (mw > 200000LL) mw = 200000LL;
-        if (mw < -200000LL) mw = -200000LL;
-        rateMw = (LONG)mw;
-    }
-
     ULONG ps = prev.PowerState;
-    if (snap->ValidMask & (WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS)) {
-        BOOLEAN usbOnline = (snap->ValidMask & WINSHENG_BM_VALID_USB) ? (snap->UsbOnline != 0U)
-                          : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING || snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
-        if (usbOnline) {
-            ps = BATTERY_POWER_ON_LINE;
-            if (snap->BattStatus == WINSHENG_PSY_STATUS_FULL || pct >= 100U) {
-                /* Full on AC/USB: BATTERY_POWER_ON_LINE only */
-            } else if (snap->BattStatus == WINSHENG_PSY_STATUS_NOT_CHARGING && pct >= 98U) {
-                /* Top-off complete: BATTERY_POWER_ON_LINE only */
-            } else {
-                /* Plugged in and below full: always report BATTERY_CHARGING so Windows
-                 * shows the charging bolt even under brief high boot/load draw on 5V USB. */
-                ps |= BATTERY_CHARGING;
-            }
-        } else {
-            ps = BATTERY_DISCHARGING;
-            if (pct <= 2U || (pct <= 4U && voltMv >= 2500U && voltMv < 3400U)) {
-                ps |= BATTERY_CRITICAL;
-            }
-        }
-    }
+    LONG rateMw = BATTERY_UNKNOWN_RATE;
+    qcompower_compute_ps_and_rate(snap, (uint32_t)prev.PowerState, (uint32_t)pct, (uint32_t)voltMv,
+                                  (uint32_t *)&ps, (int32_t *)&rateMw);
 
     ULONG tempTk = prev.TempTenthsK ? prev.TempTenthsK : 2982u;
     if ((snap->ValidMask & WINSHENG_BM_VALID_TEMP) && snap->TempC_x100 >= -4000 && snap->TempC_x100 <= 9000) {
@@ -908,7 +883,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== QcomPower v2.1.1.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + battc.sys) ===\r\n");
+            pwr_log("=== QcomPower v2.1.2.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + battc.sys) ===\r\n");
             __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -986,7 +961,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                         ZwClose(hTh);
                     }
                 }
-                pwr_log_hex("QcomPower v2.1.1.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
+                pwr_log_hex("QcomPower v2.1.2.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
                 pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
