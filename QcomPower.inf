@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Battery
 ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
 Provider    = %ProviderName%
-DriverVer   = 12/03/2026,2.1.2.0
+DriverVer   = 12/05/2026,2.1.3.0
 CatalogFile = QcomPower.cat
 PnpLockdown = 1
 

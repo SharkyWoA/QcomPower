@@ -38,13 +38,24 @@ static inline void qcompower_compute_ps_and_rate(
                        : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
                           snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
         if (usb_online) {
+            uint32_t adapter = (snap->RealType != 0U) ? snap->RealType
+                             : (snap->UsbAdapType != 0U) ? snap->UsbAdapType
+                             : snap->UsbType;
+            int weak_sdp_drain = (adapter == WINSHENG_USB_TYPE_SDP &&
+                                  (snap->ValidMask & WINSHENG_BM_VALID_CURR) &&
+                                  snap->CurrentMa < -50);
             ps = QCOMPWR_BATTERY_POWER_ON_LINE;
-            if (snap->BattStatus == WINSHENG_PSY_STATUS_FULL || pct >= 100U) {
+            if (snap->ChargeInhibited != 0U) {
+                /* Opt-in SM8550 smart_chg (0x70) bypass holding at limit: AC online, not charging */
+            } else if (snap->BattStatus == WINSHENG_PSY_STATUS_FULL || pct >= 100U) {
                 /* Full on AC/USB: BATTERY_POWER_ON_LINE only */
             } else if (snap->BattStatus == WINSHENG_PSY_STATUS_NOT_CHARGING && pct >= 98U) {
                 /* Top-off complete: BATTERY_POWER_ON_LINE only */
+            } else if (weak_sdp_drain) {
+                /* Weak 500 mA computer SDP port with net battery discharge (< -50 mA):
+                 * report plugged-in (POWER_ON_LINE) without falsely asserting BATTERY_CHARGING. */
             } else {
-                /* Plugged in and below full: always report BATTERY_CHARGING so Windows
+                /* Plugged in and below full: report BATTERY_CHARGING so Windows
                  * shows the charging bolt even under brief high boot/load draw on 5V USB. */
                 ps |= QCOMPWR_BATTERY_CHARGING;
             }

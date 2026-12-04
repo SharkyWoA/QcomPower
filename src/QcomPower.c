@@ -471,6 +471,18 @@ static void pwr_log_snapshot(const WINSHENG_BATTMGR_SNAPSHOT *snap, ULONG pwrSta
     p = pwr_append_u32(buf, p, sizeof(buf), snap->FastchgMode);
     p = pwr_append_str(buf, p, sizeof(buf), " ps=");
     p = pwr_append_u32(buf, p, sizeof(buf), pwrState);
+    if (snap->ValidMask & WINSHENG_BM_VALID_HEALTH) {
+        p = pwr_append_str(buf, p, sizeof(buf), " hlth=");
+        p = pwr_append_u32(buf, p, sizeof(buf), snap->Health);
+        p = pwr_append_str(buf, p, sizeof(buf), " soh=");
+        p = pwr_append_u32(buf, p, sizeof(buf), snap->SohPercent);
+    }
+    if ((snap->ValidMask & WINSHENG_BM_VALID_SMART_CHG) || snap->ChargeInhibited) {
+        p = pwr_append_str(buf, p, sizeof(buf), " schg=");
+        p = pwr_append_u32(buf, p, sizeof(buf), snap->SmartChgRaw);
+        p = pwr_append_str(buf, p, sizeof(buf), " inh=");
+        p = pwr_append_u32(buf, p, sizeof(buf), snap->ChargeInhibited);
+    }
     p = pwr_append_str(buf, p, sizeof(buf), "\r\n");
     pwr_log(buf);
 }
@@ -883,7 +895,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== QcomPower v2.1.2.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + battc.sys) ===\r\n");
+            pwr_log("=== QcomPower v2.1.3.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
             __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -961,7 +973,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                         ZwClose(hTh);
                     }
                 }
-                pwr_log_hex("QcomPower v2.1.2.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
+                pwr_log_hex("QcomPower v2.1.3.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
                 pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }

@@ -28,7 +28,7 @@ typedef unsigned long long uint64_t;
 #define WINSHENG_BATTMGR_REQ_CB_NAME    L"\\Callback\\WinShengBattmgrReq"
 
 #define WINSHENG_BATTMGR_MAGIC          0x54544142U /* 'BATT' */
-#define WINSHENG_BATTMGR_VERSION        1U
+#define WINSHENG_BATTMGR_VERSION        2U
 
 /* ValidMask bits */
 #define WINSHENG_BM_VALID_SOC           (1U << 0)
@@ -42,6 +42,8 @@ typedef unsigned long long uint64_t;
 #define WINSHENG_BM_VALID_STATUS        (1U << 8)
 #define WINSHENG_BM_VALID_CYCLES        (1U << 9)
 #define WINSHENG_BM_VALID_XM_FASTCHG    (1U << 10)
+#define WINSHENG_BM_VALID_HEALTH        (1U << 11)
+#define WINSHENG_BM_VALID_SMART_CHG     (1U << 12)
 
 /* Standard Linux POWER_SUPPLY_STATUS values reported by BATT_STATUS (prop 0) */
 #define WINSHENG_PSY_STATUS_UNKNOWN      0U
@@ -105,10 +107,16 @@ typedef struct _WINSHENG_BATTMGR_SNAPSHOT {
     uint32_t AdapterSvid;       /* XM_BATT_ADAPTER_SVID (0x17) */
     uint32_t Pdo2;              /* XM_BATT_PDO2 (0x19) */
     uint32_t ApdoMax;           /* XM_BATT_APDO_MAX (0x32) */
+
+    /* v2 additions (UniXNU-sheng#174 parity: health metadata + SM8550 smart_chg bypass) */
+    uint32_t Health;            /* BATT_HEALTH (prop 1): 1=Good, 2=Overheat, 3=Dead, etc. */
+    uint32_t SohPercent;        /* BATT_SOH (prop 5): 1..100% (0 = unknown) */
+    uint32_t SmartChgRaw;       /* XM_PROP_SMART_CHG (0x70) normalized readback */
+    uint32_t ChargeInhibited;   /* 1 when smart_chg bypass is actively holding at limit */
 } WINSHENG_BATTMGR_SNAPSHOT;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(WINSHENG_BATTMGR_SNAPSHOT) == 38U * 4U, "WINSHENG_BATTMGR_SNAPSHOT size");
+_Static_assert(sizeof(WINSHENG_BATTMGR_SNAPSHOT) == 42U * 4U, "WINSHENG_BATTMGR_SNAPSHOT size");
 #endif
 
 #endif /* WINSHENG_BATTMGR_IPC_H */
