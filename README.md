@@ -1,5 +1,8 @@
 # QcomPower
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Qualcomm PM8550 / PM8550B PMIC GLINK battery class miniport and GPIO hardware keys driver (`QcomPower.inf`, `ShengKeys.inf`, v2.1.3.0) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Contents
