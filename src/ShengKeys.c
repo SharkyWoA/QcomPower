@@ -26,6 +26,7 @@
 #include "sm8550_mmio.h"
 #include "sm8550_tlmm.h"
 #include "shengkeys_hall.h"
+#include "ShengKeyChords.h"
 #include "win_file_log.h"
 
 #define KEYS_VENDOR_ID      0x2717U /* Xiaomi */
@@ -67,10 +68,6 @@
 #define PDC_IRQ_CFG         0x0110U
 #define PDC_ENABLE_BANK     0x0010U
 
-#define MASK_VOL_UP         (1U << 0)
-#define MASK_VOL_DOWN       (1U << 1)
-#define MASK_POWER          (1U << 2)
-
 static const uint8_t g_KeysReportDesc[] = {
     /* Collection 1: Consumer Control (Volume Up / Down) */
     0x05, 0x0C,       /* Usage Page (Consumer) */
@@ -105,7 +102,14 @@ static const uint8_t g_KeysReportDesc[] = {
     0x75, 0x05,       /*   Report Size (5) */
     0x95, 0x01,       /*   Report Count (1) */
     0x81, 0x03,       /*   Input (Const) */
-    0xC0              /* End Collection */
+    0xC0,             /* End Collection */
+
+    /* Vendor-defined Power + Volume events and listener mask. */
+    0x06, 0x58, 0xFF, 0x09, 0x01, 0xA1, 0x01,
+    0x85, CHORD_REPORT, 0x15, 0x00, 0x25, 0x03, 0x75, 0x08, 0x95, 0x01,
+    0x09, 0x02, 0x81, 0x02, /* Input: 1 Up, 2 Down */
+    0x09, 0x03, 0xB1, 0x02, /* Feature: enabled mask */
+    0xC0
 };
 
 static const HID_DESCRIPTOR g_KeysHidDesc = {
@@ -127,6 +131,8 @@ typedef struct _KEYS_EXT {
     int            pon_apid;
     int            gpio_apid;
     uint32_t       last_mask;
+    CHORD_STATE    chords;
+    uint64_t       chord_lease;
     uint32_t       spurious;
     uint32_t       irq_count;
     PKINTERRUPT    irq_obj;
@@ -256,6 +262,7 @@ static uint64_t keys_now_ms(void) {
  * even if volume reports have backed up while HID reads are suspended. */
 static void queue_report_locked(KEYS_EXT *ext, uint8_t id, uint8_t bits) {
     ULONG count = ext->pending_head - ext->pending_tail;
+    if (id == CHORD_REPORT && count >= 6U) return;
     if (id == 1U && count >= 6U) {
         for (ULONG i = 1; i <= count; ++i) {
             uint8_t *pkt = ext->pending_ring[(ext->pending_head - i) & 7U];
@@ -330,6 +337,15 @@ static void keys_rearm_all(KEYS_EXT *ext, const char *reason) {
     ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", reason);
 }
 
+static void keys_change_locked(KEYS_EXT *ext, uint32_t cur, uint32_t enabled, uint8_t power) {
+    KEY_EVENTS e = keys_transition(&ext->chords, ext->last_mask, cur, enabled, power);
+    ext->last_mask = cur;
+    if (e.power_down) queue_system_locked(ext, e.power_down, e.power_up);
+    else if (e.power_up) queue_report_locked(ext, 2U, 0U);
+    if (e.volume_changed) queue_report_locked(ext, 1U, (uint8_t)e.volume);
+    if (e.chord) queue_report_locked(ext, CHORD_REPORT, (uint8_t)e.chord);
+}
+
 static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     (void)Dev;
     KEYS_EXT *ext = (KEYS_EXT *)Ctx;
@@ -366,27 +382,26 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     uint32_t cur = read_pressed_mask(ext);
     irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
     uint32_t prev = ext->last_mask;
-    ext->last_mask = cur;
-    /* Handle short power taps independently of simultaneous volume changes.
-     * Both real and synthesized presses use the same wake policy. */
+    BOOLEAN off = (lpon & PON_WAKE_IRQ) || __atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE);
+    uint64_t lease = __atomic_load_n(&ext->chord_lease, __ATOMIC_ACQUIRE);
+    uint32_t enabled = off ? 0U : chord_mask(lease, keys_now_ms());
+    uint8_t power = SHENG_SYSTEM_POWER;
+    /* Wake and cancelled lid closes take priority over chord recognition.
+     * A latched tap without a sampled press cannot establish overlap. */
     if (!(prev & MASK_POWER) && ((cur & MASK_POWER) || (lpon & BIT_POWER))) {
-        BOOLEAN off = (lpon & PON_WAKE_IRQ) || __atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE);
         cancelled |= ext->hall.deadline_ms != 0;
-        uint8_t bits = shengkeys_hall_power(&ext->hall, off, cancelled);
-        queue_system_locked(ext, bits, !(cur & MASK_POWER));
-    } else if ((prev & MASK_POWER) && !(cur & MASK_POWER)) {
-        queue_report_locked(ext, 2U, 0);
+        power = shengkeys_hall_power(&ext->hall, off, cancelled);
+        if (!(cur & MASK_POWER)) queue_system_locked(ext, power, TRUE);
     }
-    if ((cur ^ prev) & (MASK_VOL_UP | MASK_VOL_DOWN)) {
-        queue_report_locked(ext, 1U, (uint8_t)(cur & 3U));
-    } else if (cur == prev) {
-        if ((lpon & BIT_RESIN_VOLDN) && !(cur & MASK_VOL_DOWN)) {
-            queue_report_locked(ext, 1U, (uint8_t)((cur & 3U) | MASK_VOL_DOWN));
-            queue_report_locked(ext, 1U, (uint8_t)(cur & 3U));
-        }
-        if ((lgpio & BIT_GPIO_VOLUP) && !(cur & MASK_VOL_UP)) {
-            queue_report_locked(ext, 1U, (uint8_t)((cur & 3U) | MASK_VOL_UP));
-            queue_report_locked(ext, 1U, (uint8_t)(cur & 3U));
+    keys_change_locked(ext, cur, enabled, power);
+    if (cur == prev) {
+        uint32_t taps = ((lpon & BIT_RESIN_VOLDN) ? MASK_VOL_DOWN : 0U) |
+                        ((lgpio & BIT_GPIO_VOLUP) ? MASK_VOL_UP : 0U);
+        taps &= ~cur;
+        for (uint32_t bit = MASK_VOL_DOWN; bit; bit >>= 1U) {
+            if (!(taps & bit)) continue;
+            keys_change_locked(ext, cur | bit, taps == bit ? enabled : 0U, power);
+            keys_change_locked(ext, cur, enabled, power);
         }
     }
     KeReleaseSpinLock(&ext->pending_lock, irql);
@@ -625,6 +640,8 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     __atomic_store_n(&ext->isr_latched_pon, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&ext->isr_latched_gpio, 0, __ATOMIC_RELEASE);
     KeInitializeSpinLock(&ext->pending_lock);
+    ext->chords = (CHORD_STATE){0};
+    __atomic_store_n(&ext->chord_lease, 0ULL, __ATOMIC_RELEASE);
     ext->pending_head = 0;
     ext->pending_tail = 0;
     ExInitializeRundownProtection(&ext->rundown);
@@ -670,7 +687,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
     }
     if (!ext->hall_cb_reg)
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: Hall unavailable, buttons only\r\n");
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.4.0: OK PDC SPI 481 + D0/4s SPMI self-heal\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.3.0.1: OK PDC SPI 481 + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
@@ -739,6 +756,27 @@ static NTSTATUS KeysInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             info = sizeof(*a);
         }
         break;
+    case IOCTL_HID_SET_FEATURE:
+    case IOCTL_HID_GET_FEATURE: {
+        HID_XFER_PACKET *packet = (HID_XFER_PACKET *)buf;
+        if (!packet || packet->reportId != CHORD_REPORT || !packet->reportBuffer ||
+            packet->reportBufferLen < 2U) {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        uint64_t now = keys_now_ms();
+        if (code == IOCTL_HID_SET_FEATURE) {
+            uint8_t mask = packet->reportBuffer[1];
+            if (mask > MASK_VOLUME) { st = STATUS_INVALID_PARAMETER; break; }
+            __atomic_store_n(&ext->chord_lease, (now << 2) | mask, __ATOMIC_RELEASE);
+        } else {
+            packet->reportBuffer[0] = CHORD_REPORT;
+            packet->reportBuffer[1] = (uint8_t)chord_mask(
+                __atomic_load_n(&ext->chord_lease, __ATOMIC_ACQUIRE), now);
+        }
+        info = 2U;
+        break;
+    }
     case IOCTL_HID_READ_REPORT:
         if (out_len < 2 || !buf) {
             st = STATUS_BUFFER_TOO_SMALL;
