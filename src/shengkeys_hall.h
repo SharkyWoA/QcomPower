@@ -65,4 +65,14 @@ static inline uint8_t shengkeys_hall_power(SHENGKEYS_HALL *h, int display_off,
     return wake ? SHENG_SYSTEM_WAKE : SHENG_SYSTEM_POWER;
 }
 
+/* The watchdog can clear a pending close while the display is already
+ * off. The physical lid still vetoes touch unless folded into tablet mode. */
+static inline int shengkeys_fpc_wake_allowed(const SHENGKEYS_HALL *h, uint32_t live,
+                                             uint64_t last_ms, uint64_t now_ms)
+{
+    return !h->deadline_ms && !h->effective_lid_closed &&
+           (live & (SHENG_HALL_LID | SHENG_HALL_TABLET)) != SHENG_HALL_LID &&
+           (!last_ms || now_ms < last_ms || now_ms - last_ms >= 2000U);
+}
+
 #endif
