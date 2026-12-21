@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "../src/ShengKeyChords.h"
 
 enum { UP = MASK_VOL_UP, DOWN = MASK_VOL_DOWN, BOTH = MASK_VOLUME, P = MASK_POWER, ALL = P | BOTH };
@@ -28,7 +29,7 @@ static void quiet(const CHORD_STATE *s) {
 static void expect(CHORD_STATE *s, unsigned id, unsigned bits) {
     KEY_QUEUE *q = &s->queue;
     assert(q->tail != q->head);
-    KEY_REPORT pkt = q->ring[q->tail++ & 7U];
+    KEY_REPORT pkt = keys_take_report(q);
     assert(pkt.id == id && pkt.bits == bits);
 }
 
@@ -157,21 +158,62 @@ static void test_queue(void) {
     for (int i = 0; i < 6; ++i) assert(queue_report_locked(q, 1, i & 1));
     assert(!queue_report_locked(q, CHORD_REPORT, UP));
     press(&s, P | UP);
-    assert(s.cancelled && !s.consumed && !s.hidden_volume);
+    assert(s.cancelled && !s.consumed && s.hidden_volume == UP);
     assert(q->head - q->tail == 6);
     press(&s, 0);
     assert(q->head - q->tail == 6);
-    for (int i = 0; i < 6; ++i) expect(&s, 1, i == 5 ? 0 : i & 1);
+    for (int i = 0; i < 6; ++i) expect(&s, 1, i & 1);
     quiet(&s);
     for (int i = 0; i < 5; ++i) assert(queue_report_locked(q, CHORD_REPORT, DOWN));
     press(&s, P | UP);
     assert(s.consumed && s.hidden_volume == UP);
-    queue_system_locked(q, SHENG_SYSTEM_WAKE, 1);
+    for (int i = 0; i < 7; ++i) queue_system_locked(q, SHENG_SYSTEM_WAKE, 1);
+    for (int i = 0; i < 5; ++i) expect(&s, CHORD_REPORT, DOWN);
+    expect(&s, CHORD_REPORT, UP);
+    for (int i = 0; i < 5; ++i) {
+        expect(&s, 2, SHENG_SYSTEM_WAKE);
+        expect(&s, 2, 0);
+    }
+    quiet(&s);
+
+    /* Volume-first needs just the sixth slot. A subsequent tap still
+     * fits behind six unread shortcuts, in order, before system wake. */
+    s = listener(BOTH);
+    for (int i = 0; i < 5; ++i) assert(queue_report_locked(q, CHORD_REPORT, DOWN));
+    press(&s, UP);
+    press(&s, UP | P);
+    press(&s, 0);
+    press(&s, DOWN);
+    press(&s, 0);
     queue_system_locked(q, SHENG_SYSTEM_WAKE, 1);
     for (int i = 0; i < 5; ++i) expect(&s, CHORD_REPORT, DOWN);
     expect(&s, CHORD_REPORT, UP);
+    expect(&s, 1, DOWN);
+    expect(&s, 1, 0);
     expect(&s, 2, SHENG_SYSTEM_WAKE);
     expect(&s, 2, 0);
+    quiet(&s);
+
+    s = listener(0);
+    press(&s, UP);
+    expect(&s, 1, UP);
+    for (int i = 0; i < 10; ++i) queue_system_locked(q, SHENG_SYSTEM_WAKE, 1);
+    press(&s, 0);
+    for (int i = 0; i < 10; ++i) queue_system_locked(q, SHENG_SYSTEM_WAKE, 1);
+    while (q->tail != q->head) keys_take_report(q);
+    assert(!q->delivered_volume);
+
+    s = listener(BOTH);
+    for (int i = 0; i < 8; ++i) queue_system_locked(q, SHENG_SYSTEM_WAKE, 1);
+    press(&s, DOWN);
+    press(&s, 0);
+    assert(q->head - q->tail == KEY_QUEUE_SIZE);
+    for (int i = 0; i < 7; ++i) {
+        expect(&s, 2, SHENG_SYSTEM_WAKE);
+        expect(&s, 2, 0);
+    }
+    expect(&s, 1, DOWN);
+    expect(&s, 1, 0);
     quiet(&s);
 }
 
@@ -325,7 +367,7 @@ static void test_failed_reads(void) {
     sample(&s, 0, 0, ALL, 1040);
     quiet(&s);
     press(&s, DOWN);
-    expect(&s, 1, DOWN);
+    quiet(&s);
     sample(&s, UP, UP, 0, 1050);
     expect(&s, 1, BOTH);
     sample(&s, 0, P | DOWN, 0, 1060);
@@ -340,12 +382,14 @@ static void test_chord_timing(void) {
         CHORD_STATE s = listener(v);
         unsigned gen = s.generation;
         sample(&s, v, ALL, v, 1100);
-        expect(&s, 1, v); /* No standalone latency. */
+        quiet(&s);
         keys_set_mask(&s, v, 1200);
         assert(gen == s.generation);
         sample(&s, P | v, ALL, P, 1250);
+        assert(s.decision && !strcmp(s.decision, "fire-volume-first"));
+        assert(!s.pending_volume && s.hidden_volume == v);
         expect(&s, CHORD_REPORT, v);
-        expect(&s, 1, 0);
+        quiet(&s);
         sample(&s, v, ALL, P, 1300);
         sample(&s, 0, ALL, v, 1350);
         quiet(&s);
@@ -354,10 +398,11 @@ static void test_chord_timing(void) {
         for (unsigned mode = 0; mode < 3; ++mode) {
             s = listener(v);
             sample(&s, v, ALL, v, 1100);
-            expect(&s, 1, v);
+            quiet(&s);
             if (!mode) keys_set_mask(&s, BOTH, 1110);
             sample(&s, v, ALL, 0, 1120);
             sample(&s, P | v, mode == 1 ? ALL ^ v : ALL, P, mode == 2 ? 1251 : 1130);
+            expect(&s, 1, v);
             expect(&s, 2, SHENG_SYSTEM_POWER);
             quiet(&s);
         }
@@ -366,9 +411,10 @@ static void test_chord_timing(void) {
             if (live & ~(P | v)) continue;
             s = listener(BOTH);
             sample(&s, live, ALL, P | v, 1100);
+            assert(s.decision && !strcmp(s.decision, "fire"));
             expect(&s, CHORD_REPORT, v);
             sample(&s, 0, ALL, live, 1110);
-            sample(&s, 0, ALL, P, 1111); /* Release ISR raced preceding sample. */
+            sample(&s, 0, ALL, P | (v & ~live), 1111); /* Release ISR raced preceding sample. */
             quiet(&s);
             sample(&s, 0, ALL, P, 1250);
             expect(&s, 2, SHENG_SYSTEM_POWER);
@@ -388,7 +434,77 @@ static void test_chord_timing(void) {
     }
 }
 
+static void test_volume_first(void) {
+    for (unsigned v = UP; v <= DOWN; ++v) {
+        for (unsigned release = 0; release < 3; ++release) {
+            CHORD_STATE s = listener(BOTH);
+            sample(&s, v, ALL, v, 1100);
+            sample(&s, v, ALL, 0, 1110);
+            quiet(&s);
+            sample(&s, P | v, ALL, P, 1120);
+            expect(&s, CHORD_REPORT, v);
+            sample(&s, release == 0 ? P : release == 1 ? v : 0, ALL, 0, 1140);
+            sample(&s, 0, ALL, 0, 1150);
+            /* A release interrupt can arrive after the worker saw both up. */
+            sample(&s, 0, ALL, P | v, 1151);
+            assert(!s.pending_volume && !s.hidden_volume && !s.deferred);
+            quiet(&s);
+        }
+
+        CHORD_STATE s = listener(v);
+        sample(&s, v, ALL, v, 1100);
+        sample(&s, v, ALL, P, 1120); /* Coalesced Power while Volume held. */
+        expect(&s, CHORD_REPORT, v);
+        sample(&s, 0, ALL, v, 1130);
+        quiet(&s);
+
+        s = listener(v);
+        for (unsigned i = 0; i < 3; ++i) {
+            sample(&s, v, ALL, v, 1100 + i * 20);
+            quiet(&s);
+            sample(&s, 0, ALL, v, 1110 + i * 20);
+            expect(&s, 1, v);
+            expect(&s, 1, 0);
+            quiet(&s);
+        }
+        sample(&s, P, ALL, P, 1170); /* No overlap with the released tap. */
+        sample(&s, 0, ALL, P, 1180);
+        expect(&s, 2, SHENG_SYSTEM_POWER);
+        expect(&s, 2, 0);
+        sample(&s, 0, ALL, v, 1190); /* Entire native tap in one batch. */
+        expect(&s, 1, v);
+        expect(&s, 1, 0);
+        quiet(&s);
+
+        s = listener(v);
+        press(&s, v);
+        quiet(&s);
+        press(&s, BOTH);
+        assert(!s.pending_volume);
+        expect(&s, 1, BOTH);
+        press(&s, v);
+        expect(&s, 1, v);
+        press(&s, 0);
+        expect(&s, 1, 0);
+        quiet(&s);
+
+        for (unsigned mode = 0; mode < 5; ++mode) {
+            s = listener(mode == 0 ? 0 : mode == 1 ? BOTH ^ v : BOTH);
+            if (mode == 2) keys_suspend(&s, KEYS_DISPLAY_OFF, 1);
+            if (mode == 3) s.display_registered = 0;
+            unsigned bits = mode == 4 ? BOTH : v;
+            press(&s, bits);
+            assert(!s.pending_volume);
+            expect(&s, 1, bits);
+            press(&s, 0);
+            expect(&s, 1, 0);
+            quiet(&s);
+        }
+    }
+}
+
 int main(void) {
+    test_volume_first();
     test_chord_timing();
     test_native();
     test_single_fire();
