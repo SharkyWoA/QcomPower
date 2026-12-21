@@ -77,9 +77,9 @@ static void test_single_fire(void) {
         press(&s, P);
         press(&s, 0);
         quiet(&s);
-        /* Volume first stays native, including Power down and release. */
-        press(&s, v);
-        press(&s, P | v);
+        /* A volume hold outside the grace window stays native. */
+        sample(&s, v, ALL, v, 1010);
+        sample(&s, P | v, ALL, P, 1161);
         press(&s, 0);
         expect(&s, 1, v);
         expect(&s, 2, SHENG_SYSTEM_POWER);
@@ -157,13 +157,11 @@ static void test_queue(void) {
     for (int i = 0; i < 6; ++i) assert(queue_report_locked(q, 1, i & 1));
     assert(!queue_report_locked(q, CHORD_REPORT, UP));
     press(&s, P | UP);
-    assert(s.deferred && !s.consumed && !s.hidden_volume);
+    assert(s.cancelled && !s.consumed && !s.hidden_volume);
     assert(q->head - q->tail == 6);
     press(&s, 0);
-    assert(q->head - q->tail == 8);
+    assert(q->head - q->tail == 6);
     for (int i = 0; i < 6; ++i) expect(&s, 1, i == 5 ? 0 : i & 1);
-    expect(&s, 2, SHENG_SYSTEM_POWER);
-    expect(&s, 2, 0);
     quiet(&s);
     for (int i = 0; i < 5; ++i) assert(queue_report_locked(q, CHORD_REPORT, DOWN));
     press(&s, P | UP);
@@ -293,6 +291,20 @@ static void test_lease(void) {
 
 static void test_failed_reads(void) {
     CHORD_STATE s = listener(BOTH);
+    sample(&s, P, ALL, P, 1001);
+    sample(&s, P, P | DOWN, UP, 1010);
+    sample(&s, 0, ALL, P, 1020);
+    quiet(&s); /* Unread mapped Volume must neither inject nor lock. */
+    sample(&s, P, ALL, P, 1050);
+    sample(&s, UP, UP, UP, 1060); /* No confirmed Power level. */
+    sample(&s, 0, ALL, P, 1070);
+    expect(&s, 1, UP);
+    expect(&s, 1, 0);
+    quiet(&s);
+    sample(&s, P, ALL, P, 1100);
+    sample(&s, 0, ALL, P, 1150);
+    expect(&s, 2, SHENG_SYSTEM_POWER);
+    expect(&s, 2, 0);
     keys_start_session(&s, (KEY_SAMPLE){0, UP});
     sample(&s, 0, UP, P, 1001);
     press(&s, P);
@@ -323,7 +335,61 @@ static void test_failed_reads(void) {
     quiet(&s);
 }
 
+static void test_chord_timing(void) {
+    for (unsigned v = UP; v <= DOWN; ++v) {
+        CHORD_STATE s = listener(v);
+        unsigned gen = s.generation;
+        sample(&s, v, ALL, v, 1100);
+        expect(&s, 1, v); /* No standalone latency. */
+        keys_set_mask(&s, v, 1200);
+        assert(gen == s.generation);
+        sample(&s, P | v, ALL, P, 1250);
+        expect(&s, CHORD_REPORT, v);
+        expect(&s, 1, 0);
+        sample(&s, v, ALL, P, 1300);
+        sample(&s, 0, ALL, v, 1350);
+        quiet(&s);
+
+        /* A new mask, an old hold, or a failed level must not qualify. */
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            s = listener(v);
+            sample(&s, v, ALL, v, 1100);
+            expect(&s, 1, v);
+            if (!mode) keys_set_mask(&s, BOTH, 1110);
+            sample(&s, v, ALL, 0, 1120);
+            sample(&s, P | v, mode == 1 ? ALL ^ v : ALL, P, mode == 2 ? 1251 : 1130);
+            expect(&s, 2, SHENG_SYSTEM_POWER);
+            quiet(&s);
+        }
+        /* The worker may see either, both or neither level still down. */
+        for (unsigned live = 0; live <= ALL; ++live) {
+            if (live & ~(P | v)) continue;
+            s = listener(BOTH);
+            sample(&s, live, ALL, P | v, 1100);
+            expect(&s, CHORD_REPORT, v);
+            sample(&s, 0, ALL, live, 1110);
+            sample(&s, 0, ALL, P, 1111); /* Release ISR raced preceding sample. */
+            quiet(&s);
+            sample(&s, 0, ALL, P, 1250);
+            expect(&s, 2, SHENG_SYSTEM_POWER);
+            expect(&s, 2, 0);
+            quiet(&s);
+        }
+        s = listener(BOTH);
+        sample(&s, P, ALL, P, 1100);
+        sample(&s, 0, ALL, P | v, 1200);
+        expect(&s, CHORD_REPORT, v);
+        quiet(&s);
+        sample(&s, P, ALL, P, 1300);
+        sample(&s, v, ALL, P, 1400); /* Live Volume before its ISR. */
+        expect(&s, CHORD_REPORT, v);
+        sample(&s, 0, ALL, v, 1500);
+        quiet(&s);
+    }
+}
+
 int main(void) {
+    test_chord_timing();
     test_native();
     test_single_fire();
     test_dual();

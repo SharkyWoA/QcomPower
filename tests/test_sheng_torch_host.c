@@ -10,6 +10,7 @@ static int torch_write(void *ctx, uint8_t reg, uint8_t val);
 typedef struct {
     uint8_t r[256];
     unsigned ops, writes, fail_at, drop, late;
+    uint8_t fault_on_module, enabled;
 } BUS;
 
 /* Nonzero fields catch unmasked writes and incomplete restoration. */
@@ -38,11 +39,13 @@ static int torch_write(void *ctx, uint8_t reg, uint8_t val) {
     if (failed && !b->late) return 0;
     if (b->drop == reg) return 1;  /* ACK, but register did not latch. */
     if (reg == 0x4e && (val & 1)) {
+        b->enabled = 1;
         assert((b->r[0x46] & 0x80) && (b->r[0x49] & 1));
         assert((b->r[0x4a] & 0x7f) == 1 && !b->r[0x3e]);
         assert((b->r[0x42] & 0x7f) < 80);
     }
     b->r[reg] = val;
+    if (reg == 0x46 && (val & 0x80)) b->r[7] |= b->fault_on_module;
     return !failed;  /* A timed-out write may already have reached the PMIC. */
 }
 
@@ -128,6 +131,7 @@ static void running_fault(void) {
     assert(torch_update(&hw, &b, 16, 1100) == TORCH_FAULT);
     b.drop = 0x4e;
     assert(!torch_stop(&hw, &b) && hw.dirty);
+    assert(!(b.r[0x46] & 0x80)); /* Stuck channel, module disabled. */
     b.drop = b.r[7] = 0;
     clean(&hw, &b);
 
@@ -140,6 +144,27 @@ static void running_fault(void) {
     assert(torch_update(&hw, &b, 1, 6001) != TORCH_ON);
     assert(torch_stop(&hw, &b) && !hw.dirty);
     assert((b.r[0x4e] & 15) == 2 && (b.r[0x46] & 0x80));
+}
+
+static void configuration_faults(void) {
+    TORCH_HW hw = {0};
+    BUS b = idle;
+    b.fault_on_module = 0x20; /* OTST1 during setup, before channel enable. */
+    assert(torch_start(&hw, &b, 16, 1000) == TORCH_FAULT);
+    assert(!b.enabled);
+    b.r[7] = b.fault_on_module = 0;
+    clean(&hw, &b);
+
+    assert(torch_start(&hw, &b, 16, 7000) == TORCH_ON);
+    b.r[0x42] ^= 4;
+    unsigned writes = b.writes;
+    assert(torch_update(&hw, &b, 1, 7100) == TORCH_FAULT && b.writes == writes);
+    b.r[0x4e] |= 8;
+    b.drop = 0x4e;
+    assert(!torch_stop(&hw, &b) && (b.r[0x46] & 0x80)); /* Shared supply. */
+    b.drop = 0;
+    b.r[0x4e] &= (uint8_t)~8U;
+    clean(&hw, &b);
 }
 
 static void lease(void) {
@@ -183,5 +208,6 @@ int main(void) {
     bus_failures(1);
     lost_writes();
     running_fault();
+    configuration_faults();
     return 0;
 }

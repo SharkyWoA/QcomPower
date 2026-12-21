@@ -79,7 +79,7 @@ static const uint8_t torch_mask[T_COUNT] = { 0x01, 0x7f, 0xff, 0x7f, 0x80, 0x01 
 typedef struct {
     uint64_t peak_end, next_peak;
     uint8_t saved[T_COUNT];
-    uint8_t dirty;
+    uint8_t dirty, current;
 } TORCH_HW;
 
 static inline int torch_match(void *ctx, uint8_t reg, uint8_t mask, uint8_t value) {
@@ -99,6 +99,9 @@ static inline int torch_field(TORCH_HW *h, void *ctx, unsigned i, uint8_t value)
     uint8_t v, mask = torch_mask[i], reg = torch_reg[i];
     if (!torch_read(ctx, reg, &v)) return 0;
     value &= mask;
+    /* Never adopt a module/channel switched on by another writer. */
+    if (value && ((i == T_ENABLE && (v & 0x0f)) || (i == T_MODULE && (v & 0x80))))
+        return 0;
     if ((v & mask) == value) return 1;
     h->dirty |= (uint8_t)(1U << i);
     return torch_write(ctx, reg, (uint8_t)((v & ~mask) | value)) &&
@@ -111,6 +114,7 @@ static inline int torch_stop(TORCH_HW *h, void *ctx) {
     for (int i = T_COUNT - 1; i >= 0; --i) {
         unsigned bit = 1U << i;
         if (!(h->dirty & bit)) continue;
+        if (i < T_MODULE && !torch_match(ctx, 0x4e, 1, 0)) return 0;
         if (i == T_MODULE) {
             uint8_t en;
             if (!torch_read(ctx, 0x4e, &en) || (en & 1)) return 0;
@@ -119,7 +123,14 @@ static inline int torch_stop(TORCH_HW *h, void *ctx) {
                 continue;
             }
         }
-        if (!torch_field(h, ctx, (unsigned)i, h->saved[i])) return 0;
+        if (!torch_field(h, ctx, (unsigned)i, h->saved[i])) {
+            /* If channel disable failed, cut our module supply only when
+             * no other channel needs it. Keep both dirty bits for retry. */
+            if (i == T_ENABLE && (h->dirty & (1U << T_MODULE)) &&
+                torch_match(ctx, 0x4e, 0x0e, 0))
+                (void)torch_field(h, ctx, T_MODULE, 0);
+            return 0;
+        }
         h->dirty &= (uint8_t)~bit;
     }
     return 1;
@@ -131,14 +142,22 @@ static inline uint8_t torch_code(const TORCH_HW *h, uint8_t level, uint64_t now)
     return (uint8_t)((level * steps + TORCH_LEVELS / 2) / TORCH_LEVELS - 1);
 }
 
+/* Verify the whole channel before enabling it and on every tick. A
+ * changed target is a fault, not permission to overwrite another writer. */
+static inline int torch_configured(const TORCH_HW *h, void *ctx) {
+    return torch_match(ctx, 0x46, 0x80, 0x80) && torch_match(ctx, 0x49, 1, 1) &&
+           torch_match(ctx, 0x4a, 0x7f, 1) && torch_match(ctx, 0x3e, 0xff, 0) &&
+           torch_match(ctx, 0x42, 0x7f, h->current) && torch_healthy(ctx);
+}
+
 static inline uint8_t torch_update(TORCH_HW *h, void *ctx, uint8_t level, uint64_t now) {
     if (!level || level > TORCH_LEVELS || !(h->dirty & (1U << T_ENABLE)) ||
-        !torch_healthy(ctx) || !torch_match(ctx, 0x4e, 0x0f, 1) ||
-        !torch_match(ctx, 0x46, 0x80, 0x80) || !torch_match(ctx, 0x49, 1, 1) ||
-        !torch_match(ctx, 0x4a, 0x7f, 1) || !torch_match(ctx, 0x3e, 0xff, 0))
-        return TORCH_FAULT;
+        !torch_match(ctx, 0x4e, 0x0f, 1) || !torch_configured(h, ctx)) return TORCH_FAULT;
     h->next_peak = now + TORCH_PEAK_MS;
-    return torch_field(h, ctx, T_CURRENT, torch_code(h, level, now)) ? TORCH_ON : TORCH_FAULT;
+    uint8_t target = torch_code(h, level, now);
+    if (target != h->current && !torch_field(h, ctx, T_CURRENT, target)) return TORCH_FAULT;
+    h->current = target;
+    return TORCH_ON;
 }
 
 static inline uint8_t torch_start(TORCH_HW *h, void *ctx, uint8_t level, uint64_t now) {
@@ -155,12 +174,13 @@ static inline uint8_t torch_start(TORCH_HW *h, void *ctx, uint8_t level, uint64_
     /* Rapid toggles do not restart the peak window. */
     if (now >= h->next_peak) h->peak_end = now + TORCH_PEAK_MS;
     h->next_peak = now + TORCH_PEAK_MS;
+    h->current = torch_code(h, level, now);
     if (!torch_field(h, ctx, T_RES, 1) ||
-        !torch_field(h, ctx, T_CURRENT, torch_code(h, level, now)) ||
+        !torch_field(h, ctx, T_CURRENT, h->current) ||
         !torch_field(h, ctx, T_TIMER, 0) ||
         !torch_field(h, ctx, T_STROBE, 1) ||
         !torch_match(ctx, 0x4e, 0x0f, 0) || !torch_match(ctx, 0x46, 0x80, 0) ||
-        !torch_field(h, ctx, T_MODULE, 0x80) ||
+        !torch_field(h, ctx, T_MODULE, 0x80) || !torch_configured(h, ctx) ||
         !torch_field(h, ctx, T_ENABLE, 1)) return TORCH_FAULT;
     return torch_update(h, ctx, level, now);
 }

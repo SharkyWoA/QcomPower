@@ -17,6 +17,12 @@ Qualcomm PM8550 / PM8550B battery class miniport (`QcomPower.sys`) and GPIO hard
 - Fingerprint wake-on-touch uses `\Callback\ShengFpcWake` from [FpcFingerprint](https://github.com/SharkyWoA/FpcFingerprint) (`WinShengFpc` v1.0.50.0+). A touch emits the same System Wake Up pulse as opening the lid. Pending and committed closes block wake, as does a physically closed lid outside tablet mode. Repeat wakes are limited to one every 2 seconds. Both drivers share `src/WinShengFpcWakeIpc.h`.
 - Power + Volume shortcuts use HID vendor page `0xFF58`, usage 1, report 3. Set feature byte 1 to enable Volume Up (1), Down (2), both (3), or neither (0, the default). Renew every 3 seconds. The lease expires after 12 seconds. Input byte 1 reports 1 or 2 at most once per Power press. Pressing both volume keys together leaves them native.
 
+## ShengKeys 2.3.1.2
+
+With a live mapping and the display on, hold Power and press one mapped volume key. The driver also accepts both edges in one sample, or Power within 150 ms of a single mapped volume key that is still held. Volume starts immediately, so pressing it first can change the volume by one step. A longer hold stays native. Power alone with a lease is reported on release. Wake and lid arbitration take priority.
+
+For a live check, run `Get-Content "$env:PUBLIC\winsheng_keys.log" -Tail 10 -Wait` in PowerShell. `Chord fire` or `fire-volume-first` means the driver queued report 3. `defer` followed by `native-release` means it saw Power without a qualifying Volume edge. Other `native-*` and `cancel-*` entries give the reason. The key bits are Up 1, Down 2 and Power 4. The suspend bits are display 1, device 2 and system 4. The shared logger stops appending at 64 KiB.
+
 Built as part of [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng).
 
 ## License
