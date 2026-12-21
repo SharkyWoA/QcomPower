@@ -11,6 +11,9 @@ Qualcomm PM8550 / PM8550B battery class miniport (`QcomPower.sys`) and GPIO hard
 
 - Battery percentage, dual-cell mWh capacity, SOH, and charging telemetry via ADSP `battmgr`
 - Volume Up / Down and Power GPIO key reporting
+- HyperOS-style Hall lid/tablet arbitration with a 400 ms close debounce
+- Fingerprint wake-on-touch uses `\Callback\ShengFpcWake` from [FpcFingerprint](https://github.com/SharkyWoA/FpcFingerprint) (`WinShengFpc` v1.0.50.0+). A touch emits the same System Wake Up pulse as opening the lid. Pending and committed closes block wake, as does a physically closed lid outside tablet mode. Repeat wakes are limited to one every 2 seconds. Both drivers share `src/WinShengFpcWakeIpc.h`.
+- Power + Volume shortcuts use HID vendor page `0xFF58`, usage 1, report 3. Set feature byte 1 to enable Volume Up (1), Down (2), both (3), or neither (0, the default). Renew every 3 seconds. The lease expires after 12 seconds. Input byte 1 reports 1 or 2 at most once per Power press. Pressing both volume keys together leaves them native.
 
 Built as part of [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng).
 
