@@ -30,6 +30,8 @@
 #include "shengkeys_hall.h"
 #include "ShengKeyChords.h"
 #include "ShengTorch.h"
+/* Leave room for decisions on tablets with a full 64 KiB bring-up log. */
+#define WS_LOG_MAX_BYTES (256U * 1024U)
 #include "win_file_log.h"
 #include "WinShengFpcWakeIpc.h"
 
@@ -161,6 +163,7 @@ typedef struct _KEYS_EXT {
     volatile LONG  stopping;
     volatile LONG  resume_pending;
     volatile uint64_t isr_latched_pon; /* High word is the first Power IRQ generation. */
+    volatile uint64_t power_irq_ms; /* Published before BIT_POWER, read before rearming PON. */
     volatile ULONG isr_latched_gpio;
     uint32_t       pdc_ver;
     KEVENT         wd_exited;
@@ -475,7 +478,7 @@ static void drain_reports(KEYS_EXT *ext) {
         if (q->tail == q->head) break;
         PIRP irp = hid_take_read(&ext->read, FALSE);
         if (!irp) break;
-        KEY_REPORT pkt = q->ring[q->tail++ & 7U];
+        KEY_REPORT pkt = keys_take_report(q);
         ((uint8_t *)irp->UserBuffer)[0] = pkt.id;
         ((uint8_t *)irp->UserBuffer)[1] = pkt.bits;
         KeReleaseSpinLock(&ext->pending_lock, irql);
@@ -523,6 +526,8 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     uint64_t batch = __atomic_exchange_n(&ext->isr_latched_pon, 0, __ATOMIC_ACQ_REL);
     ULONG lpon = (ULONG)batch;
     uint32_t generation = (lpon & BIT_POWER) ? (uint32_t)(batch >> 32) : ext->keys.generation;
+    uint64_t power_irq_ms = (lpon & BIT_POWER) ?
+        __atomic_load_n(&ext->power_irq_ms, __ATOMIC_ACQUIRE) : 0;
     uint32_t was_power = ext->keys.last_mask & MASK_POWER;
     BOOLEAN cancelled = (lpon & PON_CANCELLED_CLOSE) ||
                         ((lpon & BIT_POWER) && ext->hall.deadline_ms);
@@ -568,6 +573,7 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
             sample.valid_mask |= retry.valid_mask;
         }
     }
+    BOOLEAN wake_timer = FALSE;
     const char *decision = NULL;
     uint32_t trace[6];
     irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
@@ -580,19 +586,25 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
         trace[1] = sample.mask;
         trace[2] = sample.valid_mask;
         trace[3] = latched;
-        cancelled = keys_process_sample(&ext->keys, &ext->hall, sample, latched, off,
-                                        cancelled, generation, keys_now_ms());
+        /* Power may have interrupted a Volume worker during the SPMI read. */
+        if (!power_irq_ms && (sample.mask & MASK_POWER) &&
+            (__atomic_load_n(&ext->isr_latched_pon, __ATOMIC_ACQUIRE) & BIT_POWER))
+            power_irq_ms = __atomic_load_n(&ext->power_irq_ms, __ATOMIC_ACQUIRE);
+        wake_timer = ext->keys.pending_volume != 0;
+        cancelled = keys_process_sample_at(&ext->keys, &ext->hall, sample, latched, off,
+                                           cancelled, generation, keys_now_ms(), power_irq_ms);
+        wake_timer |= ext->keys.pending_volume != 0;
         trace[4] = ext->keys.mask;
         trace[5] = ext->keys.suspended;
         decision = ext->keys.decision;
         if (!decision && (latched & ~sample.valid_mask)) decision = "read-failed";
     }
     KeReleaseSpinLock(&ext->pending_lock, irql);
-    if (cancelled) KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
     drain_reports(ext);
 
     /* Clear work_queued ONLY after all SPMI writes complete (prevents concurrent re-entry on same work_item!) */
     __atomic_store_n(&ext->work_queued, 0, __ATOMIC_SEQ_CST);
+    if (cancelled || wake_timer) KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
     if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0 &&
         (__atomic_load_n(&ext->isr_latched_pon, __ATOMIC_ACQUIRE) != 0U ||
          __atomic_load_n(&ext->isr_latched_gpio, __ATOMIC_ACQUIRE) != 0U ||
@@ -630,7 +642,9 @@ static NTSTATUS NTAPI KeysDisplayStateCb(const void *SettingGuid, PVOID Value, U
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
     LONG prev = __atomic_exchange_n(&ext->in_s0ix, entering, __ATOMIC_ACQ_REL);
     keys_suspend_locked(ext, KEYS_DISPLAY_OFF, entering);
+    BOOLEAN release = entering && ext->keys.queue.delivered_volume;
     KeReleaseSpinLock(&ext->pending_lock, irql);
+    if (release) drain_reports(ext);
     if (prev != entering) {
         KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
     }
@@ -661,13 +675,25 @@ static VOID NTAPI KeysWatchdogThread(PVOID Context) {
             } else {
                 uint8_t bits = shengkeys_hall_expire(&ext->hall, now, live);
                 if (bits) {
-                    keys_invalidate(&ext->keys);
+                    keys_sleep(&ext->keys);
                     queue_system_locked(&ext->keys.queue, bits, TRUE);
                 }
             }
             KeReleaseSpinLock(&ext->pending_lock, irql);
             drain_reports(ext);
             continue;
+        }
+        if (ext->keys.pending_volume) {
+            int sampling = __atomic_load_n(&ext->work_queued, __ATOMIC_ACQUIRE) ||
+                           __atomic_load_n(&ext->isr_latched_pon, __ATOMIC_ACQUIRE) ||
+                           __atomic_load_n(&ext->isr_latched_gpio, __ATOMIC_ACQUIRE);
+            uint64_t volume_at = keys_volume_tick(&ext->keys, now, sampling);
+            if (!volume_at) {
+                KeReleaseSpinLock(&ext->pending_lock, irql);
+                drain_reports(ext);
+                continue;
+            }
+            if (!deadline || volume_at < deadline) deadline = volume_at;
         }
         KeReleaseSpinLock(&ext->pending_lock, irql);
 
@@ -771,6 +797,8 @@ static BOOLEAN KeysIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
                 /* Publish flags and generation together. A subsequent IRQ
                  * must not retag an earlier press across a lease change. */
                 uint64_t old = __atomic_load_n(&ext->isr_latched_pon, __ATOMIC_RELAXED);
+                if ((flags & BIT_POWER) && !(old & BIT_POWER))
+                    __atomic_store_n(&ext->power_irq_ms, keys_now_ms(), __ATOMIC_RELEASE);
                 uint64_t next;
                 do {
                     next = old | flags;
@@ -974,7 +1002,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         else
             ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: ShengFpcWake unavailable, no fingerprint wake\r\n");
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.3.1.2: OK torch HID + PDC SPI 481 + Hall arbitration + FPC wake-on-touch + D0/4s SPMI self-heal\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.3.1.3: OK torch HID + PDC SPI 481 + Hall arbitration + FPC wake-on-touch + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
@@ -1067,12 +1095,18 @@ static NTSTATUS KeysInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         if (mask > MASK_VOLUME) { st = STATUS_INVALID_PARAMETER; break; }
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
         uint64_t now = keys_now_ms();
+        BOOLEAN pending = ext->keys.pending_volume != 0;
         if (code == IOCTL_HID_SET_FEATURE) {
             keys_set_mask(&ext->keys, mask, now);
         } else {
             mask = (uint8_t)chord_mask(&ext->keys, now);
         }
+        BOOLEAN flushed = pending && !ext->keys.pending_volume;
         KeReleaseSpinLock(&ext->pending_lock, irql);
+        if (flushed) {
+            KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
+            drain_reports(ext);
+        }
         if (code == IOCTL_HID_GET_FEATURE) {
             packet->reportBuffer[0] = CHORD_REPORT;
             packet->reportBuffer[1] = mask;
@@ -1186,6 +1220,7 @@ static NTSTATUS KeysPower(PDEVICE_OBJECT Dev, PIRP Irp) {
             KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->pending_lock);
             int dx = keys_torch_in_dx(ext);
             keys_suspend_locked(ext, device ? KEYS_DEVICE_SLEEP : KEYS_SYSTEM_SLEEP, entering);
+            BOOLEAN release = entering && ext->keys.queue.delivered_volume;
             int defer = entering && !dx && (ext->torch.state == TORCH_STOPPING || ext->torch_cleanup) &&
                         !ext->torch_power_irp[type] && !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE);
             if (defer) {
@@ -1196,6 +1231,7 @@ static NTSTATUS KeysPower(PDEVICE_OBJECT Dev, PIRP Irp) {
             }
             KeReleaseSpinLock(&ext->pending_lock, irql);
             KeSetEvent(&ext->wd_wake_ev, IO_NO_INCREMENT, FALSE);
+            if (release) drain_reports(ext);
             if (defer) return STATUS_PENDING;
         }
     }
