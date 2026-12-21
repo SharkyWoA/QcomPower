@@ -8,6 +8,8 @@
 
 /* Vendor page FF58, usage 1. The listener renews its mask every 3 s. */
 #define CHORD_REPORT 3U
+#define CHORD_GRACE_MS 150ULL
+#define POWER_ECHO_MS 50ULL
 #define CHORD_TIMEOUT_MS 12000ULL
 
 typedef struct {
@@ -33,7 +35,9 @@ typedef struct {
     uint32_t deferred, consumed, cancelled, hidden_volume;
     uint32_t generation; /* Also read atomically at DIRQL by the Power ISR. */
     uint32_t mask;
-    uint64_t renewed_ms;
+    uint64_t renewed_ms, volume_ms, power_up_ms;
+    uint32_t recent_volume, power_up_seen, missed_volume;
+    const char *decision; /* Last Power decision, for PASSIVE_LEVEL tracing. */
     uint32_t display_registered, suspended;
     KEY_QUEUE queue;
 } CHORD_STATE;
@@ -81,6 +85,7 @@ static inline void queue_system_locked(KEY_QUEUE *q, uint8_t bits, int pulse) {
  * already-hidden volume until its own release, even across a reconnect. */
 static inline void keys_invalidate(CHORD_STATE *s) {
     __atomic_fetch_add(&s->generation, 1U, __ATOMIC_RELEASE);
+    s->recent_volume = 0;
     if (s->deferred) s->cancelled = 1;
     s->deferred = s->consumed = 0;
     KEY_QUEUE *q = &s->queue;
@@ -134,6 +139,8 @@ static inline void keys_stop_session(CHORD_STATE *s) {
 }
 
 static inline void keys_start_session(CHORD_STATE *s, KEY_SAMPLE sample) {
+    s->recent_volume = s->power_up_seen = s->missed_volume = 0;
+    s->decision = 0;
     s->last_mask = keys_merge_sample(s->last_mask, sample);
     s->deferred = s->consumed = 0;
     s->hidden_volume &= s->last_mask;
@@ -145,28 +152,48 @@ static inline void keys_start_session(CHORD_STATE *s, KEY_SAMPLE sample) {
 }
 
 /* Only a fresh, screen-on System Power press can start deferral. */
-static inline void keys_transition(CHORD_STATE *s, uint32_t cur, uint32_t enabled, uint8_t power) {
+static inline void keys_transition(CHORD_STATE *s, uint32_t cur, uint32_t enabled,
+                                   uint8_t power, uint32_t early) {
     KEY_QUEUE *q = &s->queue;
     uint32_t prev = s->last_mask;
     uint32_t old_volume = prev & MASK_VOLUME & ~s->hidden_volume;
     s->last_mask = cur;
     s->hidden_volume &= cur;
     if ((cur & MASK_POWER) && !(prev & MASK_POWER) && !s->cancelled) {
-        s->deferred = power == SHENG_SYSTEM_POWER && enabled && !(prev & MASK_VOLUME);
-        if (!s->deferred) queue_system_locked(q, power, 0);
+        s->deferred = power == SHENG_SYSTEM_POWER && enabled && (!(prev & MASK_VOLUME) || early);
+        if (!s->deferred) {
+            if (power == SHENG_SYSTEM_WAKE) s->decision = "wake";
+            else if (enabled) s->decision = "native-volume-held";
+            queue_system_locked(q, power, 0);
+        } else s->decision = "defer";
     }
     if (s->deferred && (cur & MASK_POWER)) {
-        uint32_t pressed = cur & ~prev & MASK_VOLUME;
+        uint32_t pressed = (cur & ~prev & MASK_VOLUME) | early;
         /* Two keys down, even on successive edges, are native. Once the
          * chord fires, suppress further mapped taps for this Power hold. */
         if ((cur & MASK_VOLUME) != MASK_VOLUME && (pressed & enabled)) {
-            if (!s->consumed && queue_report_locked(q, CHORD_REPORT, (uint8_t)pressed))
-                s->consumed = 1;
+            if (!s->consumed) {
+                /* Volume-first needs a slot to balance its native down, too. */
+                if ((!early || q->head - q->tail < 5U) &&
+                    queue_report_locked(q, CHORD_REPORT, (uint8_t)pressed)) {
+                    s->consumed = 1;
+                    s->decision = early ? "fire-volume-first" : "fire";
+                } else {
+                    /* An overloaded reader must not turn a mapped shortcut
+                     * into a lock. Leave Volume native and cancel Power. */
+                    s->decision = "cancel-queue-full";
+                    s->deferred = 0;
+                    s->cancelled = 1;
+                }
+            }
             if (s->consumed) s->hidden_volume |= pressed;
         }
     }
     if ((prev & MASK_POWER) && !(cur & MASK_POWER)) {
-        if (s->deferred && !s->consumed) {
+        if (s->deferred && !s->consumed && s->missed_volume) {
+            s->decision = "cancel-read-failed";
+        } else if (s->deferred && !s->consumed) {
+            s->decision = "native-release";
             queue_system_locked(q, SHENG_SYSTEM_POWER, 1);
             q->ring[(q->head - 2U) & 7U].deferred = 1;
         } else if (!s->deferred && !s->cancelled) {
@@ -186,26 +213,80 @@ static inline int keys_process_sample(CHORD_STATE *s, SHENGKEYS_HALL *hall,
                                       uint64_t now_ms) {
     uint32_t prev = s->last_mask;
     uint32_t cur = keys_merge_sample(prev, sample);
+    uint32_t unread = latched & ~sample.valid_mask;
     latched &= sample.valid_mask;
+    s->decision = 0;
     off |= (s->suspended & KEYS_DISPLAY_OFF) != 0;
     if (off && s->deferred) keys_invalidate(s);
     uint32_t enabled = chord_mask(s, now_ms);
-    if (off || s->suspended || !s->display_registered || generation != s->generation)
+    int stale = generation != s->generation;
+    if (off || s->suspended || !s->display_registered || stale) enabled = 0;
+
+    /* A held bit merged from a failed PON read does not prove overlap.
+     * Do not inject a shortcut or replay Power for that ambiguous pair. */
+    if (s->deferred && !(sample.valid_mask & MASK_POWER) &&
+        ((cur | latched) & ~prev & enabled)) {
+        s->missed_volume = 1;
+        s->decision = "read-failed";
         enabled = 0;
+    }
+
+    /* A second ISR can publish the release while the first worker is
+     * already sampling it. Never turn that trailing edge into a new tap.
+     * A real sampled down (including wake) always wins. */
+    uint32_t taps = latched & ~prev & ~cur;
+    if ((taps & MASK_POWER) && !off && s->power_up_seen &&
+        now_ms - s->power_up_ms <= POWER_ECHO_MS) {
+        taps &= ~MASK_POWER;
+        s->decision = "release-echo";
+    }
+    uint32_t down = cur | taps;
+    uint32_t volume = down & MASK_VOLUME;
+    uint32_t early = 0;
     uint8_t power = SHENG_SYSTEM_POWER;
-    /* A short Power tap without a sampled press cannot establish overlap. */
-    if (!(prev & MASK_POWER) && ((cur | latched) & MASK_POWER) && !s->cancelled) {
-        cancelled |= hall->deadline_ms != 0;
-        power = shengkeys_hall_power(hall, off, cancelled);
-        if (!(cur & MASK_POWER)) queue_system_locked(&s->queue, power, 1);
+    if (!(prev & MASK_POWER) && (down & MASK_POWER)) {
+        if (s->cancelled) s->decision = "cancel-held";
+        else {
+            cancelled |= hall->deadline_ms != 0;
+            power = shengkeys_hall_power(hall, off, cancelled);
+            if (!enabled)
+                s->decision = !s->display_registered ? "native-no-display" :
+                              s->suspended ? "native-suspended" :
+                              stale ? "native-generation" : "native-no-lease";
+            /* Do not promote a stale or dual Volume level to a shortcut. */
+            if (volume && volume == s->recent_volume && (volume & enabled) &&
+                (volume & sample.valid_mask) && now_ms - s->volume_ms <= CHORD_GRACE_MS)
+                early = volume;
+        }
     }
-    keys_transition(s, cur, enabled, power);
-    uint32_t taps = latched & ~cur & MASK_VOLUME;
-    if (cur == prev && taps) {
-        /* Process simultaneous latched taps as one native volume report. */
-        keys_transition(s, cur | taps, enabled, power);
-        keys_transition(s, cur, enabled, power);
+    if ((prev | down) & MASK_POWER || volume != (cur & MASK_VOLUME) ||
+        !(volume & enabled) || volume == MASK_VOLUME) {
+        s->recent_volume = 0;
+    } else if (!(prev & MASK_VOLUME) && (sample.valid_mask & MASK_POWER)) {
+        s->recent_volume = volume;
+        s->volume_ms = now_ms;
     }
-    if ((sample.valid_mask & MASK_POWER) && !(cur & MASK_POWER)) s->cancelled = 0;
+
+    /* After repeated read failures a mapped IRQ is evidence against a
+     * standalone Power press, but insufficient to inject a shortcut. */
+    if (!(prev & MASK_POWER)) s->missed_volume = 0;
+    if ((s->deferred || (down & MASK_POWER)) && (unread & enabled & ~prev))
+        s->missed_volume = 1;
+
+    /* Fold completed taps into the same batch as live edges. In particular
+     * a latched Volume tap must be offered BEFORE releasing deferred Power.
+     * A release of a previously sampled Volume is never a new tap. */
+    if (s->deferred && !(cur & MASK_POWER) && ((latched | cur) & ~prev & MASK_VOLUME))
+        down |= MASK_POWER;
+    keys_transition(s, down, enabled, power, early);
+    if (down != cur) keys_transition(s, cur, enabled, power, 0);
+    if ((sample.valid_mask & MASK_POWER) && !(cur & MASK_POWER)) {
+        if ((prev | down) & MASK_POWER) {
+            s->power_up_seen = 1;
+            s->power_up_ms = now_ms;
+        }
+        if (s->cancelled && !s->decision) s->decision = "cancel-release";
+        s->cancelled = 0;
+    }
     return cancelled;
 }

@@ -17,6 +17,12 @@
 - 指纹触摸唤醒通过 [FpcFingerprint](https://github.com/SharkyWoA/FpcFingerprint)（`WinShengFpc` v1.0.50.0+）的 `\Callback\ShengFpcWake` 通知，发出与霍尔开盖相同的 System Wake Up 脉冲。盖合待定、已生效或非平板模式下检测到实际合盖时，均阻止唤醒。两次唤醒至少间隔 2 秒。两驱动共用 `src/WinShengFpcWakeIpc.h`。
 - 电源键与音量键组合使用 HID 厂商页 `0xFF58`、用法 1、报告 3。功能报告的字节 1 可启用音量加（1）、音量减（2）、两者（3），或全部关闭（0，默认）。每 3 秒续租一次，12 秒后过期。每次按住电源键最多触发一次，输入报告的字节 1 为 1 或 2。同时按下两个音量键时保留原生行为。
 
+## ShengKeys 2.3.1.2
+
+亮屏且映射租约有效时，按住电源键再按一个已映射的音量键即可触发。也支持同一次采样检测到两个按键，或先按住一个已映射的音量键，在 150 毫秒内按下电源键。音量键立即上报，先按时可能改变一档音量，按住超过窗口则保留原生行为。租约有效时，单按电源键在松开时上报。唤醒和霍尔盖合仲裁优先。
+
+在 PowerShell 运行 `Get-Content "$env:PUBLIC\winsheng_keys.log" -Tail 10 -Wait` 即可查看实时日志。`Chord fire` 或 `fire-volume-first` 表示报告 3 已入队。`defer` 后出现 `native-release` 表示未检测到符合条件的音量键。其他 `native-*` 和 `cancel-*` 条目说明原因。按键位为音量加 1、音量减 2、电源 4。暂停位为熄屏 1、设备休眠 2、系统休眠 4。共享日志达到 64 KiB 后停止追加。
+
 作为子模块集成于 [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng)。
 
 ## 许可证
