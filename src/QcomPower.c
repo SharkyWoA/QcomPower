@@ -16,6 +16,8 @@
 #include "winsheng_battmgr_ipc.h"
 #include "qcompower_rate.h"
 
+#define QCOMPOWER_VERSION "2.1.5.1"
+
 typedef int32_t  NTSTATUS;
 typedef uint8_t  BOOLEAN, UCHAR, KIRQL;
 typedef int8_t   CHAR;
@@ -916,7 +918,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== QcomPower v2.1.4.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
+            pwr_log("=== QcomPower v" QCOMPOWER_VERSION " StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
             __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -994,7 +996,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                         ZwClose(hTh);
                     }
                 }
-                pwr_log_hex("QcomPower v2.1.4.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
+                pwr_log_hex("QcomPower v" QCOMPOWER_VERSION ": battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
                 pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }
