@@ -16,7 +16,7 @@
 #include "winsheng_battmgr_ipc.h"
 #include "qcompower_rate.h"
 
-#define QCOMPOWER_VERSION "2.1.5.1"
+#define QCOMPOWER_VERSION "2.1.5.2"
 
 typedef int32_t  NTSTATUS;
 typedef uint8_t  BOOLEAN, UCHAR, KIRQL;
@@ -62,6 +62,7 @@ typedef const uint16_t *PCWSTR;
 #define IRP_MN_SURPRISE_REMOVAL         0x17u
 
 #define FILE_DEVICE_BATTERY             0x00000029u
+#define IOCTL_SHENG_CHARGE_MODE          0x0029A400u /* write access, vendor function 0x900, buffered */
 #define FILE_DEVICE_SECURE_OPEN         0x00000100u
 #define DO_BUFFERED_IO                  0x00000004u
 #define DO_DEVICE_INITIALIZING          0x00000080u
@@ -1040,6 +1041,29 @@ static NTSTATUS PwrDeviceControl(PDEVICE_OBJECT fdo, PIRP irp) {
     NTSTATUS st = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "wpwr", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(st)) { irp->IoStatus.Status = st; irp->IoStatus.Information = 0; IofCompleteRequest(irp, IO_NO_INCREMENT); return st; }
     NTSTATUS stopSt = ext->StopLockInited ? IoAcquireRemoveLockEx(&ext->StopLock, irp, "wpwr", 1, sizeof(IO_REMOVE_LOCK)) : STATUS_DELETE_PENDING;
+    if (irp->CurrentStackLocation->Parameters.DeviceIoControl.IoControlCode == IOCTL_SHENG_CHARGE_MODE) {
+        ULONG mode = 0;
+        if (!NT_SUCCESS(stopSt) || !ext->ReqCbObj) {
+            st = STATUS_NO_SUCH_DEVICE;
+        } else if (!irp->SystemBuffer ||
+                   irp->CurrentStackLocation->Parameters.DeviceIoControl.InputBufferLength != sizeof(mode)) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            mem_copy(&mode, irp->SystemBuffer, sizeof(mode));
+            st = STATUS_INVALID_PARAMETER;
+            if (mode <= WINSHENG_CHARGE_MODE_BYPASS) {
+                ExNotifyCallback(ext->ReqCbObj, (PVOID)(ULONG_PTR)WINSHENG_BATTMGR_REQ_CHARGE_MODE,
+                                 (PVOID)(ULONG_PTR)mode);
+                st = STATUS_SUCCESS; /* Delivery only, no hardware state implied. */
+            }
+        }
+        if (NT_SUCCESS(stopSt)) IoReleaseRemoveLockEx(&ext->StopLock, irp, sizeof(IO_REMOVE_LOCK));
+        IoReleaseRemoveLockEx(&ext->RemoveLock, irp, sizeof(IO_REMOVE_LOCK));
+        irp->IoStatus.Status = st;
+        irp->IoStatus.Information = 0;
+        IofCompleteRequest(irp, IO_NO_INCREMENT);
+        return st;
+    }
     if (!NT_SUCCESS(stopSt) || !ext->ClassData) {
         if (NT_SUCCESS(stopSt)) IoReleaseRemoveLockEx(&ext->StopLock, irp, sizeof(IO_REMOVE_LOCK));
         IoSkipStack(irp);
