@@ -16,7 +16,7 @@
 #include "winsheng_battmgr_ipc.h"
 #include "qcompower_rate.h"
 
-#define QCOMPOWER_VERSION "2.1.5.2"
+#define QCOMPOWER_VERSION "2.1.5.3"
 
 typedef int32_t  NTSTATUS;
 typedef uint8_t  BOOLEAN, UCHAR, KIRQL;
