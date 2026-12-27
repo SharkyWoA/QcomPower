@@ -24,19 +24,29 @@ static inline void qcompower_compute_ps_and_rate(
     uint32_t *out_ps,
     int32_t *out_rate_mw)
 {
+    int usb_online = -1;
+    if (snap->ValidMask & (WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS)) {
+        usb_online = (snap->ValidMask & WINSHENG_BM_VALID_USB) ? (snap->UsbOnline != 0U)
+                   : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
+                      snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
+    }
+
     int32_t rate_mw = QCOMPWR_BATTERY_UNKNOWN_RATE;
     if (snap->ValidMask & WINSHENG_BM_VALID_CURR) {
-        int64_t mw = ((int64_t)volt_mv * (int64_t)snap->CurrentMa) / 1000LL;
-        if (mw > 200000LL) mw = 200000LL;
-        if (mw < -200000LL) mw = -200000LL;
-        rate_mw = (int32_t)mw;
+        if (usb_online == 0 && snap->CurrentMa > 0) {
+            /* Adapter is gone but the cached battery snapshot still carries the
+             * last charging current.  Do not report a stale positive RateMw. */
+            rate_mw = QCOMPWR_BATTERY_UNKNOWN_RATE;
+        } else {
+            int64_t mw = ((int64_t)volt_mv * (int64_t)snap->CurrentMa) / 1000LL;
+            if (mw > 200000LL) mw = 200000LL;
+            if (mw < -200000LL) mw = -200000LL;
+            rate_mw = (int32_t)mw;
+        }
     }
 
     uint32_t ps = prev_ps;
-    if (snap->ValidMask & (WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS)) {
-        int usb_online = (snap->ValidMask & WINSHENG_BM_VALID_USB) ? (snap->UsbOnline != 0U)
-                       : (snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
-                          snap->BattStatus == WINSHENG_PSY_STATUS_FULL);
+    if (usb_online >= 0) {
         if (usb_online) {
             /* A plugged-in tablet can still draw from the battery when the
              * adapter cannot keep up with the system load.  This happens with
@@ -74,6 +84,12 @@ static inline void qcompower_compute_ps_and_rate(
      * BATTERY_UNKNOWN_RATE (0x80000000) when current telemetry is not present. */
     if ((ps & QCOMPWR_BATTERY_CHARGING) && rate_mw != QCOMPWR_BATTERY_UNKNOWN_RATE && rate_mw < 0) {
         rate_mw = 0;
+    }
+
+    /* Final guard: off-line discharging must never expose a positive rate. */
+    if ((ps & QCOMPWR_BATTERY_DISCHARGING) && !(ps & QCOMPWR_BATTERY_POWER_ON_LINE) &&
+        rate_mw != QCOMPWR_BATTERY_UNKNOWN_RATE && rate_mw > 0) {
+        rate_mw = QCOMPWR_BATTERY_UNKNOWN_RATE;
     }
 
     if (out_ps) *out_ps = ps;

@@ -120,6 +120,38 @@ int main(void) {
     qcompower_compute_ps_and_rate(&snap, 0U, 50U, 4000U, &ps, &rate);
     assert(rate == -200000);
 
-    printf("PASS: test_qcompower_rate_host (online net-discharge + smart_chg inhibit + RateMw)\n");
+    /* 10. Unplugged while the cached snapshot still carries the last positive
+     *     charging current: must not export a stale positive ChargeRate. */
+    memset(&snap, 0, sizeof(snap));
+    snap.ValidMask  = WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS | WINSHENG_BM_VALID_CURR;
+    snap.UsbOnline  = 0U;
+    snap.BattStatus = WINSHENG_PSY_STATUS_DISCHARGING;
+    snap.CurrentMa  = 6994;
+    qcompower_compute_ps_and_rate(&snap, QCOMPWR_BATTERY_POWER_ON_LINE | QCOMPWR_BATTERY_CHARGING, 74U, 4300U, &ps, &rate);
+    assert(ps == QCOMPWR_BATTERY_DISCHARGING);
+    assert(rate == QCOMPWR_BATTERY_UNKNOWN_RATE);
+
+    /* 10b. Same stale positive current with only VALID_USB (no VALID_STATUS). */
+    snap.ValidMask = WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_CURR;
+    qcompower_compute_ps_and_rate(&snap, QCOMPWR_BATTERY_POWER_ON_LINE, 74U, 4300U, &ps, &rate);
+    assert(ps == QCOMPWR_BATTERY_DISCHARGING);
+    assert(rate == QCOMPWR_BATTERY_UNKNOWN_RATE);
+
+    /* 10c. Offline with a plausible negative current keeps the negative rate. */
+    snap.ValidMask  = WINSHENG_BM_VALID_USB | WINSHENG_BM_VALID_STATUS | WINSHENG_BM_VALID_CURR;
+    snap.CurrentMa  = -910;
+    qcompower_compute_ps_and_rate(&snap, QCOMPWR_BATTERY_POWER_ON_LINE | QCOMPWR_BATTERY_CHARGING, 74U, 4182U, &ps, &rate);
+    assert(ps == QCOMPWR_BATTERY_DISCHARGING);
+    assert(rate == -3805);
+
+    /* 10d. Final guard: previous state says off-line discharging but no fresh
+     *      USB/status bits are present and the current sample is positive. */
+    snap.ValidMask = WINSHENG_BM_VALID_CURR;
+    snap.CurrentMa = 3000;
+    qcompower_compute_ps_and_rate(&snap, QCOMPWR_BATTERY_DISCHARGING, 74U, 4000U, &ps, &rate);
+    assert(ps == QCOMPWR_BATTERY_DISCHARGING);
+    assert(rate == QCOMPWR_BATTERY_UNKNOWN_RATE);
+
+    printf("PASS: test_qcompower_rate_host (online net-discharge + smart_chg inhibit + offline stale-rate + RateMw)\n");
     return 0;
 }
